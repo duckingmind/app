@@ -62,7 +62,7 @@ test('task tracking survives reload without storing credentials', () => {
     setItem: (key: string, value: string) => { entries.set(key, value) },
     removeItem: (key: string) => { entries.delete(key) },
   }
-  const keys = generationTaskStorageKeys('pelican', '0.3.7')
+  const keys = generationTaskStorageKeys('pelican', '0.3.8')
   const submission = {
     requestId: 'request-123',
     userId: 'user-1',

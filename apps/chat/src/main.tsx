@@ -4,6 +4,7 @@ import { agent, createAppClient, readAppSessionFromStorage, type AppSdkError } f
 import appManifest from '../manifest.json'
 import { registerChatAgent } from './chatAgent'
 import { conversationForMode, conversationKind, conversationMatchesMode, creativeTaskSummaries, messageMatchesMode, sortConversations } from './conversations'
+import { createConversationRunRegistry, type ConversationRunPhase } from './conversationRuns'
 import { createLocalChatPersistence } from './chatPersistence'
 import { deliverMediaAssets } from './mediaDelivery'
 import { singleFlight } from './singleFlight'
@@ -21,6 +22,7 @@ import {
   imageSettingsSummary,
   resolveImageSettings,
   updateImageSettings,
+  mediaSubmissionHeaders,
   modelDurationOptions,
   modelValues,
   modelsForMode,
@@ -725,8 +727,7 @@ function App() {
   const [taskTrayOpen, setTaskTrayOpen] = React.useState(false)
   const [taskMessageFocus, setTaskMessageFocus] = React.useState<{ conversationId: string; messageId: string } | null>(null)
   const [loading, setLoading] = React.useState(true)
-  const [generating, setGenerating] = React.useState(false)
-  const [preparingAttachments, setPreparingAttachments] = React.useState(false)
+  const [runRevision, setRunRevision] = React.useState(0)
   const [status, setStatus] = React.useState('正在连接平台...')
   const [statusKind, setStatusKind] = React.useState<StatusKind>('loading')
   const [error, setError] = React.useState<ErrorDetail | null>(null)
@@ -757,13 +758,14 @@ function App() {
   const textareaRef = React.useRef<HTMLTextAreaElement>(null)
   const editingTextareaRef = React.useRef<HTMLTextAreaElement>(null)
   const messagesRef = React.useRef<HTMLDivElement>(null)
-  const abortRef = React.useRef<AbortController | null>(null)
   const conversationsRef = React.useRef<Conversation[]>([])
   const activeIdRef = React.useRef('')
+  const workspaceModeRef = React.useRef<CreativeMode>('chat')
   const selectedModelRef = React.useRef('')
   const modelsRef = React.useRef<ModelItem[]>([])
   const creativeModelsRef = React.useRef<Record<'image' | 'video' | 'music' | 'voice', ModelItem[]>>({ image: [], video: [], music: [], voice: [] })
   const selectedCreativeModelsRef = React.useRef<Record<'image' | 'video' | 'music' | 'voice', string>>({ image: '', video: '', music: '', voice: '' })
+  const conversationRunsRef = React.useRef(createConversationRunRegistry<CreativeMode>())
   const generatingRef = React.useRef(false)
   const followMessagesRef = React.useRef(true)
   const agentRevisionRef = React.useRef(makeId('revision'))
@@ -779,14 +781,57 @@ function App() {
   const referenceUploadPromisesRef = React.useRef(new Map<string, Promise<ReferenceAsset>>())
   const draftSaveTimerRef = React.useRef<number | null>(null)
   const autoRecoveryControllersRef = React.useRef(new Map<string, AbortController>())
+  const inputRef = React.useRef(input)
+  const referencesRef = React.useRef(references)
+  const voicePreviewTextRef = React.useRef(voicePreviewText)
+  inputRef.current = input
+  referencesRef.current = references
+  voicePreviewTextRef.current = voicePreviewText
+  workspaceModeRef.current = workspaceMode
 
-  const clearReferenceFiles = (removed = references) => {
+  const isConversationRunning = (conversationId: string) => conversationRunsRef.current.has(conversationId)
+  const isDraftVisible = (conversationId: string, mode: CreativeMode) => activeIdRef.current === conversationId && workspaceModeRef.current === mode
+  const beginConversationRun = (conversationId: string, mode: CreativeMode, phase: ConversationRunPhase = 'running', controller = new AbortController()) => {
+    const existing = conversationRunsRef.current.get(conversationId)
+    if (existing) return existing
+    const run = conversationRunsRef.current.begin(conversationId, mode, phase, controller)
+    generatingRef.current = conversationRunsRef.current.hasAny
+    setRunRevision((revision) => revision + 1)
+    return run
+  }
+  const setConversationRunPhase = (conversationId: string, controller: AbortController, phase: ConversationRunPhase) => {
+    if (!conversationRunsRef.current.setPhase(conversationId, controller, phase)) return
+    generatingRef.current = conversationRunsRef.current.hasAny
+    setRunRevision((revision) => revision + 1)
+  }
+  const endConversationRun = (conversationId: string, controller: AbortController) => {
+    if (!conversationRunsRef.current.end(conversationId, controller)) return
+    generatingRef.current = conversationRunsRef.current.hasAny
+    setRunRevision((revision) => revision + 1)
+    if (conversationsRef.current.length > MAX_CONVERSATIONS) {
+      const sorted = sortConversations(conversationsRef.current, conversationsRef.current.length)
+      const runningIds = new Set(conversationRunsRef.current.ids())
+      const protectedIds = new Set([...runningIds, activeIdRef.current])
+      const next = [
+        ...sorted.filter((conversation) => protectedIds.has(conversation.id)),
+        ...sorted.filter((conversation) => !protectedIds.has(conversation.id)).slice(0, Math.max(0, MAX_CONVERSATIONS - protectedIds.size)),
+      ]
+      if (next.length < conversationsRef.current.length) updateConversations(() => next, true)
+    }
+  }
+  const updateConversationStatus = (conversationId: string, message: string, kind: StatusKind) => {
+    if (activeIdRef.current !== conversationId) return
+    setStatus(message)
+    setStatusKind(kind)
+  }
+
+  const clearReferenceFiles = (removed = references, ownerConversationId = activeIdRef.current, ownerMode = activeMode) => {
     removed.forEach((reference) => {
       if (!reference.preview.startsWith('blob:')) return
       URL.revokeObjectURL(reference.preview)
       referenceURLsRef.current.delete(reference.preview)
     })
-    setReferences([])
+    if (isDraftVisible(ownerConversationId, ownerMode)) setReferences([])
   }
 
   const openReferencePreview = (src: string) => {
@@ -950,7 +995,12 @@ function App() {
   }, [persistDraftsNow])
 
   const updateConversations = React.useCallback((updater: (current: Conversation[]) => Conversation[], immediate = false) => {
-    const next = sortConversations(updater(conversationsRef.current), MAX_CONVERSATIONS)
+    const sorted = sortConversations(updater(conversationsRef.current), conversationsRef.current.length + 1)
+    const runningIds = new Set(conversationRunsRef.current.ids())
+    const protectedIds = new Set([...runningIds, activeIdRef.current])
+    const protectedConversations = sorted.filter((conversation) => protectedIds.has(conversation.id))
+    const other = sorted.filter((conversation) => !protectedIds.has(conversation.id))
+    const next = [...protectedConversations, ...other.slice(0, Math.max(0, MAX_CONVERSATIONS - protectedConversations.length))]
     conversationsRef.current = next
     agentRevisionRef.current = makeId('revision')
     setConversations(next)
@@ -1052,6 +1102,7 @@ function App() {
         activeIdRef.current = loaded[0].id
         const initialMode = loaded[0].mode || 'chat'
         setWorkspaceMode(initialMode)
+        workspaceModeRef.current = initialMode
         const initialDraft = draftsRef.current[`${loaded[0].id}:${initialMode}`] || { input: '', references: [] }
         setInput(initialDraft.input)
         setVoicePreviewText(initialDraft.previewText || '你好，欢迎来到创作空间。')
@@ -1158,7 +1209,6 @@ function App() {
     void load()
     return () => {
       active = false
-      abortRef.current?.abort()
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current)
         saveTimerRef.current = null
@@ -1172,6 +1222,13 @@ function App() {
     }
   }, [loadAttempt, persistDraftsNow, persistNow])
 
+  React.useEffect(() => () => {
+    conversationRunsRef.current.abortAll()
+    generatingRef.current = false
+    autoRecoveryControllersRef.current.forEach((controller) => controller.abort())
+    autoRecoveryControllersRef.current.clear()
+  }, [])
+
   React.useEffect(() => {
     activeIdRef.current = activeId
     if (!activeId) return
@@ -1179,9 +1236,19 @@ function App() {
     window.requestAnimationFrame(() => messagesRef.current?.scrollTo({ top: messagesRef.current.scrollHeight, behavior: 'smooth' }))
   }, [activeId])
 
-  const sortedConversations = React.useMemo(() => sortConversations(conversations, MAX_CONVERSATIONS), [conversations])
+  const runningConversationCount = conversationRunsRef.current.size
+  const sortedConversations = React.useMemo(
+    () => sortConversations(conversations, Math.max(MAX_CONVERSATIONS, conversationRunsRef.current.size)),
+    [conversations, runRevision],
+  )
   const activeConversation = sortedConversations.find((conversation) => conversation.id === activeId) || sortedConversations[0]
   const activeMode = workspaceMode
+  const activeRun = React.useMemo(
+    () => activeConversation ? conversationRunsRef.current.get(activeConversation.id) : undefined,
+    [activeConversation?.id, runRevision],
+  )
+  const generating = Boolean(activeRun)
+  const preparingAttachments = activeRun?.phase === 'preparing'
   const visibleConversations = React.useMemo(
     () => sortedConversations.filter((conversation) => conversationMatchesMode(conversation, activeMode)),
     [activeMode, sortedConversations],
@@ -1227,7 +1294,7 @@ function App() {
 
   const saveActiveDraft = (conversationId = activeIdRef.current, mode = activeMode) => {
     if (!conversationId) return
-    draftsRef.current[draftKey(conversationId, mode)] = { input, references: [...references], previewText: mode === 'voice' ? voicePreviewText : undefined }
+    draftsRef.current[draftKey(conversationId, mode)] = { input: inputRef.current, references: [...referencesRef.current], previewText: mode === 'voice' ? voicePreviewTextRef.current : undefined }
     scheduleDraftPersist()
   }
 
@@ -1238,6 +1305,7 @@ function App() {
     const nextMode = preferredMode && conversationMatchesMode(conversation, preferredMode)
       ? preferredMode
       : conversation.mode || 'chat'
+    const nextRun = conversationRunsRef.current.get(conversation.id)
     const nextModel = selectModelForMode(nextMode, conversation.model)
     const draft = draftsRef.current[draftKey(conversation.id, nextMode)] || { input: '', references: [] }
     setActiveId(conversation.id)
@@ -1245,6 +1313,9 @@ function App() {
     setEditingMessageId('')
     setEditingContent('')
     setWorkspaceMode(nextMode)
+    workspaceModeRef.current = nextMode
+    setStatus(nextRun ? nextRun.phase === 'preparing' ? '正在准备附件...' : nextRun.mode === 'chat' ? '正在生成回复...' : `正在生成${modeLabel(nextRun.mode)}...` : '对话已切换')
+    setStatusKind(nextRun ? 'working' : 'ready')
     if (nextMode === 'chat') {
       selectedModelRef.current = nextModel
       setSelectedModel(nextModel)
@@ -1303,7 +1374,7 @@ function App() {
   }
 
   const selectConversation = (id: string) => {
-    if (generating) return
+    if (loading) return
     const conversation = conversationsRef.current.find((item) => item.id === id)
     if (!conversation) return
     activateConversation(conversation, true, true, activeMode)
@@ -1311,11 +1382,14 @@ function App() {
   }
 
   const newConversation = () => {
-    if (generating) return
+    if (loading) return
+    saveActiveDraft()
     const modeModel = selectModelForMode(workspaceMode)
     const conversation = createConversation(modeModel, workspaceMode)
-    updateConversations((current) => [conversation, ...current].slice(0, MAX_CONVERSATIONS), true)
-    activateConversation(conversation)
+    activeIdRef.current = conversation.id
+    setActiveId(conversation.id)
+    updateConversations((current) => [conversation, ...current], true)
+    activateConversation(conversation, true, false)
     setStatus('新对话已创建')
     setStatusKind('ready')
     setMobileSidebar(false)
@@ -1323,7 +1397,6 @@ function App() {
   }
 
   const switchConversationMode = (nextMode: CreativeMode) => {
-    if (generating) return
     if (nextMode === activeMode) {
       setMobileSidebar(false)
       return
@@ -1336,17 +1409,17 @@ function App() {
     setEditingContent('')
 
     let nextConversation = conversationForMode(conversationsRef.current, nextMode)
+    if (nextConversation && isConversationRunning(nextConversation.id)) nextConversation = undefined
     if (!nextConversation) {
       nextConversation = createConversation(selectModelForMode(nextMode), nextMode)
+      activeIdRef.current = nextConversation.id
       updateConversations((current) => [nextConversation!, ...current], true)
     }
     activateConversation(nextConversation, true, false, nextMode)
-    setStatus(`${modeLabel(nextMode)}工作台已切换`)
-    setStatusKind('ready')
   }
 
   const requestRemoveConversation = (id: string) => {
-    if (generating) return
+    if (isConversationRunning(id)) return
     if (!conversationsRef.current.some((conversation) => conversation.id === id)) return
     deleteTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     setPendingDeleteId(id)
@@ -1354,15 +1427,16 @@ function App() {
 
   const removeConversation = () => {
     const id = pendingDeleteId
-    if (!id || generating) return
+    if (!id || isConversationRunning(id)) return
     const deletingActive = id === activeIdRef.current
     if (id === activeIdRef.current) saveActiveDraft()
     const remaining = conversationsRef.current.filter((conversation) => conversation.id !== id)
     const modeConversation = conversationForMode(remaining, activeMode)
     const next = modeConversation
       ? remaining
-      : [createConversation(selectModelForMode(activeMode), activeMode), ...remaining].slice(0, MAX_CONVERSATIONS)
+      : [createConversation(selectModelForMode(activeMode), activeMode), ...remaining]
     const nextActiveConversation = modeConversation || next[0]
+    if (deletingActive && nextActiveConversation) activeIdRef.current = nextActiveConversation.id
     updateConversations(() => next, true)
     for (const key of Object.keys(draftsRef.current)) {
       if (key.startsWith(`${id}:`)) {
@@ -1413,7 +1487,7 @@ function App() {
   }
 
   const changeAudioCreationType = (nextMode: 'music' | 'voice') => {
-    if (generating || activeMode !== 'music' && activeMode !== 'voice') return
+    if (activeMode !== 'music' && activeMode !== 'voice') return
     switchConversationMode(nextMode)
   }
 
@@ -1480,14 +1554,14 @@ function App() {
           })).then((restored) => {
             const key = draftKey(conversation.id, mode)
             draftsRef.current[key] = { input: source.content, previewText: source.previewText, references: restored }
-            setReferences(restored)
+            if (isDraftVisible(conversation.id, mode)) setReferences(restored)
             scheduleDraftPersist()
           }).catch((restoreError) => {
-            setReferences([])
+            if (isDraftVisible(conversation.id, mode)) setReferences([])
             showToast({ message: `原任务的参考图片暂时无法恢复，请重新添加：${platformErrorDetail(restoreError).message}` }, 'none')
           })
         } else {
-          setReferences([])
+          if (isDraftVisible(conversation.id, mode)) setReferences([])
           if (names.length) showToast({ message: '原任务的参考图片缺少可恢复的资产编号，请重新添加图片。' }, 'none')
         }
         const key = draftKey(conversation.id, mode)
@@ -1517,7 +1591,7 @@ function App() {
     const key = draftKey(conversationId, 'chat')
     const current = draftsRef.current[key] || { input: '', references: [] }
     draftsRef.current[key] = { ...current, input: restored }
-    if (activeIdRef.current === conversationId) setInput(restored)
+    if (isDraftVisible(conversationId, 'chat')) setInput(restored)
   }
 
   const updateMessage = (conversationId: string, messageId: string, updater: (message: ChatMessage) => ChatMessage, immediate = false) => {
@@ -1567,20 +1641,18 @@ function App() {
   }
 
   const executeStream = async (conversationId: string, assistantId: string, requestMessages: ChatMessage[], model: string, externalSignal?: AbortSignal) => {
-    const controller = new AbortController()
-    abortRef.current?.abort()
-    abortRef.current = controller
+    const existingRun = conversationRunsRef.current.get(conversationId)
+    const controller = existingRun?.controller || new AbortController()
+    if (!existingRun) beginConversationRun(conversationId, 'chat', 'running', controller)
+    else setConversationRunPhase(conversationId, controller, 'running')
     const abortFromCaller = () => controller.abort()
     if (externalSignal) {
       if (externalSignal.aborted) controller.abort()
       else externalSignal.addEventListener('abort', abortFromCaller, { once: true })
     }
-    generatingRef.current = true
-    setGenerating(true)
     dismissToast()
     setError(null)
-    setStatus('正在生成回复...')
-    setStatusKind('working')
+    updateConversationStatus(conversationId, '正在生成回复...', 'working')
     let output = ''
     let lastEventData: unknown = null
     try {
@@ -1608,30 +1680,25 @@ function App() {
       }
       if (!output.trim()) throw new Error('平台没有返回可展示的文本。')
       updateMessage(conversationId, assistantId, (message) => ({ ...message, content: output.trim(), state: 'complete' }), true)
-      setStatus('回复完成')
-      setStatusKind('ready')
+      updateConversationStatus(conversationId, '回复完成', 'ready')
       return { content: output.trim(), state: 'complete' as const }
     } catch (streamError) {
       const lastUserPrompt = [...requestMessages].reverse().find((message) => message.role === 'user')?.content || ''
       if (controller.signal.aborted) {
         updateMessage(conversationId, assistantId, (message) => ({ ...message, content: output, state: 'stopped', error: output ? '已停止生成' : '生成已停止' }), true)
         if (lastUserPrompt) restoreChatPrompt(conversationId, lastUserPrompt)
-        setStatus('已停止生成')
-        setStatusKind('ready')
+        updateConversationStatus(conversationId, '已停止生成', 'ready')
         return { content: output, state: 'stopped' as const }
       }
       const detail = platformErrorDetail(streamError)
       updateMessage(conversationId, assistantId, (message) => ({ ...message, content: output, state: 'error', error: detail.message, requestId: detail.requestId }), true)
       if (lastUserPrompt) restoreChatPrompt(conversationId, lastUserPrompt)
-      setError(detail)
-      setStatus(displayError(detail))
-      setStatusKind('error')
+      if (activeIdRef.current === conversationId) setError(detail)
+      updateConversationStatus(conversationId, displayError(detail), 'error')
       return { content: output, state: 'error' as const, error: detail.message, requestId: detail.requestId }
     } finally {
       externalSignal?.removeEventListener('abort', abortFromCaller)
-      if (abortRef.current === controller) abortRef.current = null
-      generatingRef.current = false
-      setGenerating(false)
+      endConversationRun(conversationId, controller)
     }
   }
 
@@ -1639,17 +1706,16 @@ function App() {
   executeStreamRef.current = executeStream
 
   const refreshMediaMessage = async (conversationId: string, message: ChatMessage) => {
-    if ((!message.taskId && !message.idempotencyKey) || !message.mode || message.mode === 'chat' || generatingRef.current) return
+    if ((!message.taskId && !message.idempotencyKey) || !message.mode || message.mode === 'chat' || isConversationRunning(conversationId)) return
     const recoveryKey = `${conversationId}:${message.id}`
-    autoRecoveryControllersRef.current.get(recoveryKey)?.abort()
+    const existingRecoveryController = autoRecoveryControllersRef.current.get(recoveryKey)
+    existingRecoveryController?.abort()
+    if (existingRecoveryController) endConversationRun(conversationId, existingRecoveryController)
     autoRecoveryControllersRef.current.delete(recoveryKey)
     const mode = message.mode
     const controller = new AbortController()
-    abortRef.current = controller
-    generatingRef.current = true
-    setGenerating(true)
-    setStatus(`正在查询${modeLabel(mode)}任务...`)
-    setStatusKind('working')
+    beginConversationRun(conversationId, mode, 'polling', controller)
+    updateConversationStatus(conversationId, `正在查询${modeLabel(mode)}任务...`, 'working')
     let taskId = message.taskId || ''
     const readTask = async (response: Record<string, unknown>) => {
       taskId = taskIdFrom(response) || taskId
@@ -1661,14 +1727,12 @@ function App() {
       const voiceId = mode === 'voice' ? voiceIdFrom(response) : ''
       if (media.length || (mode === 'voice' && state === 'complete')) {
         updateMessage(conversationId, message.id, (current) => ({ ...current, media, state: 'complete', content: '', error: undefined, ...(voiceId ? { voiceId } : {}) }), true)
-        setStatus(`${modeLabel(mode)}创作完成`)
-        setStatusKind('ready')
+        updateConversationStatus(conversationId, `${modeLabel(mode)}创作完成`, 'ready')
         return 'complete' as const
       }
       if (state === 'failed') {
         updateMessage(conversationId, message.id, (current) => ({ ...current, state: 'error', error: errorMessage(response, `${modeLabel(mode)}创作失败`), content: '' }), true)
-        setStatus(`${modeLabel(mode)}任务失败`)
-        setStatusKind('error')
+        updateConversationStatus(conversationId, `${modeLabel(mode)}任务失败`, 'error')
         return 'failed' as const
       }
       return 'pending' as const
@@ -1687,18 +1751,19 @@ function App() {
         if (await readTask(response) !== 'pending') return
       }
       updateMessage(conversationId, message.id, (current) => ({ ...current, state: 'stopped', content: '', error: '任务仍在后台处理中，可稍后继续查询' }), true)
-      setStatus(controller.signal.aborted ? '已停止查询，任务仍在后台运行' : '任务仍在后台处理')
-      setStatusKind('ready')
+      updateConversationStatus(conversationId, controller.signal.aborted ? '已停止查询，任务仍在后台运行' : '任务仍在后台处理', 'ready')
     } catch (refreshError) {
+      if (controller.signal.aborted) {
+        updateMessage(conversationId, message.id, (current) => ({ ...current, state: 'stopped', error: '已停止查询，任务仍在后台运行' }), true)
+        updateConversationStatus(conversationId, '已停止查询，任务仍在后台运行', 'ready')
+        return
+      }
       const detail = platformErrorDetail(refreshError)
       updateMessage(conversationId, message.id, (current) => ({ ...current, state: 'stopped', error: taskId ? '暂时无法查询任务，请稍后重试。' : '提交状态尚未确认，可稍后继续查询原任务。' }), true)
       showToast(detail, 'none')
-      setStatus(detail.message)
-      setStatusKind('error')
+      updateConversationStatus(conversationId, detail.message, 'error')
     } finally {
-      if (abortRef.current === controller) abortRef.current = null
-      generatingRef.current = false
-      setGenerating(false)
+      endConversationRun(conversationId, controller)
     }
   }
 
@@ -1714,10 +1779,12 @@ function App() {
       const voiceId = mode === 'voice' ? voiceIdFrom(response) : ''
       if (media.length || (mode === 'voice' && state === 'complete')) {
         updateMessage(conversationId, message.id, (current) => ({ ...current, media, state: 'complete', content: '', error: undefined, ...(voiceId ? { voiceId } : {}) }), true)
+        updateConversationStatus(conversationId, `${modeLabel(mode)}创作完成`, 'ready')
         return 'complete' as const
       }
       if (state === 'failed') {
         updateMessage(conversationId, message.id, (current) => ({ ...current, state: 'error', error: errorMessage(response, `${modeLabel(mode)}创作失败`), content: '' }), true)
+        updateConversationStatus(conversationId, `${modeLabel(mode)}任务失败`, 'error')
         return 'failed' as const
       }
       return 'pending' as const
@@ -1729,6 +1796,7 @@ function App() {
       }
       if (!taskId) {
         updateMessage(conversationId, message.id, (current) => ({ ...current, state: 'stopped', error: '提交状态尚未确认，可点击“查询原提交”重试' }), true)
+        updateConversationStatus(conversationId, '提交状态尚未确认', 'ready')
         return
       }
       for (let attempt = 0; attempt < MEDIA_POLL_ATTEMPTS; attempt += 1) {
@@ -1738,10 +1806,38 @@ function App() {
         const response = await app.api.request<Record<string, unknown>>(taskPath(mode, taskId), { signal: controller.signal })
         if (await readTask(response) !== 'pending') return
       }
-      if (!controller.signal.aborted) updateMessage(conversationId, message.id, (current) => ({ ...current, state: 'stopped', error: '任务仍在后台处理，可点击“继续查询”重试' }), true)
+      if (!controller.signal.aborted) {
+        updateMessage(conversationId, message.id, (current) => ({ ...current, state: 'stopped', error: '任务仍在后台处理，可点击“继续查询”重试' }), true)
+        updateConversationStatus(conversationId, '任务仍在后台处理', 'ready')
+      }
     } catch {
-      if (!controller.signal.aborted) updateMessage(conversationId, message.id, (current) => ({ ...current, state: 'stopped', error: '任务暂时无法查询，可点击“继续查询”重试' }), true)
+      if (!controller.signal.aborted) {
+        updateMessage(conversationId, message.id, (current) => ({ ...current, state: 'stopped', error: '任务暂时无法查询，可点击“继续查询”重试' }), true)
+        updateConversationStatus(conversationId, '任务暂时无法查询', 'ready')
+      }
+    } finally {
+      if (controller.signal.aborted) {
+        updateMessage(conversationId, message.id, (current) => current.state === 'streaming'
+          ? { ...current, state: 'stopped', error: '已停止查询，任务仍在后台运行' }
+          : current, true)
+        updateConversationStatus(conversationId, '已停止查询，任务仍在后台运行', 'ready')
+      }
     }
+  }
+
+  const startMediaRecovery = (conversationId: string, message: ChatMessage) => {
+    if (!message.mode || message.mode === 'chat' || (!message.taskId && !message.idempotencyKey)) return
+    const recoveryKey = `${conversationId}:${message.id}`
+    if (autoRecoveryControllersRef.current.has(recoveryKey)) return
+    const controller = new AbortController()
+    const run = beginConversationRun(conversationId, message.mode, 'polling', controller)
+    if (run.controller !== controller) return
+    autoRecoveryControllersRef.current.set(recoveryKey, controller)
+    updateConversationStatus(conversationId, `正在查询${modeLabel(message.mode)}任务...`, 'working')
+    void recoverPendingMediaMessage(conversationId, message, controller).finally(() => {
+      endConversationRun(conversationId, controller)
+      if (autoRecoveryControllersRef.current.get(recoveryKey) === controller) autoRecoveryControllersRef.current.delete(recoveryKey)
+    })
   }
 
   const recoverPendingMediaMessages = (items: Conversation[]) => {
@@ -1752,11 +1848,7 @@ function App() {
       .map((message) => ({ conversationId: conversation.id, message })))
       .slice(-MAX_AUTO_RECOVERY_TASKS)
     for (const { conversationId, message } of pending) {
-      const key = `${conversationId}:${message.id}`
-      if (autoRecoveryControllersRef.current.has(key)) continue
-      const controller = new AbortController()
-      autoRecoveryControllersRef.current.set(key, controller)
-      void recoverPendingMediaMessage(conversationId, message, controller).finally(() => autoRecoveryControllersRef.current.delete(key))
+      startMediaRecovery(conversationId, message)
     }
   }
 
@@ -1764,10 +1856,6 @@ function App() {
     if (loading || !activeId) return
     const conversation = conversationsRef.current.find((item) => item.id === activeId)
     if (conversation) recoverPendingMediaMessages([conversation])
-    return () => {
-      autoRecoveryControllersRef.current.forEach((controller) => controller.abort())
-      autoRecoveryControllersRef.current.clear()
-    }
   }, [loading, activeId])
 
   const submitCreative = async (retry?: CreativeRetryRequest) => {
@@ -1778,7 +1866,7 @@ function App() {
     const requestedModel = retry?.model || (mode === 'chat' ? selectedModelRef.current : conversation?.model || selectedCreativeModelsRef.current[mode])
     const modelList = mode === 'chat' ? modelsRef.current : creativeModelsRef.current[mode]
     const currentModelForSubmit = modelList.find((item) => modelId(item) === requestedModel) || (retry ? undefined : currentModel)
-    if (mode === 'chat' || !content || !conversation || generatingRef.current || !currentModelForSubmit) return
+    if (mode === 'chat' || !content || !conversation || isConversationRunning(conversation.id) || !currentModelForSubmit) return
     if (mode === 'voice' && (!previewText || previewText.length > 500)) {
       showToast({ message: '请填写试听文案，最多 500 个字符。' }, 'none')
       return
@@ -1817,20 +1905,20 @@ function App() {
         referenceURLsRef.current.add(preview)
         return { ...reference, preview }
       })
-      setInput(content)
-      setReferences(restoredReferences)
       draftsRef.current[activeDraftKey] = { input: content, references: restoredReferences, previewText: mode === 'voice' ? previewText : undefined }
+      if (isDraftVisible(conversation.id, mode)) {
+        setInput(content)
+        setReferences(restoredReferences)
+        if (mode === 'voice') setVoicePreviewText(previewText)
+      }
       scheduleDraftPersist()
     }
     // Reusable chat/video references are durable COS assets. Image edits are
     // one-shot inputs: their bytes go only to the operation-specific multipart
     // request, so no second asset upload is created.
     if (selectedReferences.length && creativeReferenceTransport(mode) === 'cos') {
-      generatingRef.current = true
-      setGenerating(true)
-      setPreparingAttachments(true)
-      setStatus('正在上传参考图片...')
-      setStatusKind('working')
+      const preparationRun = beginConversationRun(conversation.id, mode, 'preparing')
+      updateConversationStatus(conversation.id, '正在上传参考图片...', 'working')
       try {
         // Keep each reference's key tied to its draft identity. A failed
         // upload can then be retried without creating a second asset, even
@@ -1852,22 +1940,14 @@ function App() {
         restoreCreativeDraft()
         const detail = platformErrorDetail(uploadError)
         showToast({ ...detail, message: `参考图片上传失败：${detail.message}` }, 'none')
-        setStatus(detail.message)
-        setStatusKind('error')
-        generatingRef.current = false
-        setGenerating(false)
-        setPreparingAttachments(false)
+        updateConversationStatus(conversation.id, detail.message, 'error')
+        endConversationRun(conversation.id, preparationRun.controller)
         return
       }
-      generatingRef.current = false
-      setGenerating(false)
-      setPreparingAttachments(false)
+      endConversationRun(conversation.id, preparationRun.controller)
     } else if (selectedReferences.some((reference) => !reference.file.size)) {
-      generatingRef.current = true
-      setGenerating(true)
-      setPreparingAttachments(true)
-      setStatus('正在恢复图片编辑输入...')
-      setStatusKind('working')
+      const preparationRun = beginConversationRun(conversation.id, mode, 'preparing')
+      updateConversationStatus(conversation.id, '正在恢复图片编辑输入...', 'working')
       try {
         selectedReferences = await Promise.all(selectedReferences.map(async (reference) => {
           if (reference.file.size) return reference
@@ -1887,16 +1967,11 @@ function App() {
       } catch (restoreError) {
         restoreCreativeDraft()
         showToast({ message: `图片编辑输入恢复失败：${platformErrorDetail(restoreError).message}` }, 'none')
-        setStatus(platformErrorDetail(restoreError).message)
-        setStatusKind('error')
-        generatingRef.current = false
-        setGenerating(false)
-        setPreparingAttachments(false)
+        updateConversationStatus(conversation.id, platformErrorDetail(restoreError).message, 'error')
+        endConversationRun(conversation.id, preparationRun.controller)
         return
       }
-      generatingRef.current = false
-      setGenerating(false)
-      setPreparingAttachments(false)
+      endConversationRun(conversation.id, preparationRun.controller)
     }
     if (mode === 'image' && selectedReferences.reduce((total, reference) => total + reference.file.size, 0) > MAX_IMAGE_EDIT_REQUEST_BYTES) {
       restoreCreativeDraft()
@@ -1923,21 +1998,19 @@ function App() {
         : [...item.messages, userMessage, assistant].slice(-MAX_MESSAGES)
       return { ...item, title: item.messages.length ? item.title : titleFor(content), mode, model, updatedAt: now(), messages }
     }), true)
-    changeInput('')
-    clearReferenceFiles(selectedReferences)
+    if (isDraftVisible(conversation.id, mode)) setInput('')
+    clearReferenceFiles(selectedReferences, conversation.id, mode)
     draftsRef.current[activeDraftKey] = { input: '', references: [], previewText: mode === 'voice' ? previewText : undefined }
     scheduleDraftPersist()
-    generatingRef.current = true
-    setGenerating(true)
+    const controller = new AbortController()
+    beginConversationRun(conversation.id, mode, 'running', controller)
     dismissToast()
     setError(null)
-    setStatus(`正在生成${modeLabel(mode)}...`)
-    setStatusKind('working')
-    const controller = new AbortController()
-    abortRef.current = controller
+    updateConversationStatus(conversation.id, `正在生成${modeLabel(mode)}...`, 'working')
     let acceptedTaskId = ''
     let terminalFailure = false
     let terminalMessage = ''
+    let shouldStartRecovery = false
     const readResult = async (response: unknown) => {
       acceptedTaskId = taskIdFrom(response) || acceptedTaskId
       const media = await deliverMediaAssets(referenceAssetApi, assetsFromResponse(response, taskContentType(mode)))
@@ -1946,14 +2019,16 @@ function App() {
       if (acceptedTaskId) updateMessage(conversation.id, assistantId, (message) => ({ ...message, taskId: acceptedTaskId }), true)
       if (media.length || (mode === 'voice' && taskStatus(response) === 'complete')) {
         updateMessage(conversation.id, assistantId, (message) => ({ ...message, media, state: 'complete', content: '', error: undefined, ...(voiceId ? { voiceId } : {}) }), true)
-        setStatus(`${modeLabel(mode)}创作完成`)
-        setStatusKind('ready')
+        updateConversationStatus(conversation.id, `${modeLabel(mode)}创作完成`, 'ready')
         return true
       }
       if (taskStatus(response) === 'failed') {
         terminalFailure = true
         terminalMessage = errorMessage(response, `${modeLabel(mode)}创作失败`)
-        throw new Error(terminalMessage)
+        restoreCreativeDraft()
+        updateMessage(conversation.id, assistantId, (message) => ({ ...message, state: 'error', error: terminalMessage, content: '' }), true)
+        updateConversationStatus(conversation.id, `${modeLabel(mode)}任务失败`, 'error')
+        return true
       }
       return false
     }
@@ -1965,9 +2040,9 @@ function App() {
           const form = new FormData()
           for (const [key, value] of Object.entries(parameters)) form.append(key, String(value))
           selectedReferences.forEach((reference) => form.append('image[]', reference.file, reference.file.name))
-          response = await app.api.request('/images/edits', { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: form })
+          response = await app.api.request('/images/edits', { method: 'POST', signal: controller.signal, headers: mediaSubmissionHeaders('image', idempotencyKey), body: form })
         } else {
-          response = await app.api.request('/images/generations', { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(parameters) })
+          response = await app.api.request('/images/generations', { method: 'POST', signal: controller.signal, headers: mediaSubmissionHeaders('image', idempotencyKey), body: JSON.stringify(parameters) })
         }
       } else if (mode === 'video') {
         const durations = modelDurationOptions(currentModelForSubmit)
@@ -1981,10 +2056,10 @@ function App() {
           ...(currentModelForSubmit.supports_audio_generation ? { generate_audio: true } : {}),
           ...(refs.length ? { input_references: refs } : {}),
         }
-        response = await app.api.request('/videos', { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(parameters) })
+        response = await app.api.request('/videos', { method: 'POST', signal: controller.signal, headers: mediaSubmissionHeaders('video', idempotencyKey), body: JSON.stringify(parameters) })
       } else if (mode === 'voice') {
         response = await app.api.request('/voice-design/generations', {
-          method: 'POST', headers: { 'Idempotency-Key': idempotencyKey },
+          method: 'POST', signal: controller.signal, headers: mediaSubmissionHeaders('voice', idempotencyKey),
           body: JSON.stringify({ model, prompt: content, preview_text: previewText }),
         })
       } else {
@@ -1993,23 +2068,27 @@ function App() {
         const audioMode = selectedOption(musicMode, optionsFor(currentModelForSubmit, 'audio_modes', 'audio_mode'), currentModelForSubmit, 'audio_mode')
         const outputFormat = selectedOption(musicFormat, optionsFor(currentModelForSubmit, 'output_formats', 'output_format'), currentModelForSubmit, 'output_format')
         response = await app.api.request('/music/generations', {
-          method: 'POST', headers: { 'Idempotency-Key': idempotencyKey },
+          method: 'POST', signal: controller.signal, headers: mediaSubmissionHeaders('music', idempotencyKey),
           body: JSON.stringify({ model, prompt: content, ...(duration > 0 ? { duration } : {}), ...(audioMode ? { audio_mode: audioMode } : {}), ...(outputFormat ? { output_format: outputFormat } : {}) }),
         })
       }
       if (await readResult(response)) return
       if (!acceptedTaskId) throw new Error('平台没有返回可恢复的任务信息，请稍后查看创作记录。')
-      for (let attempt = 0; attempt < MEDIA_POLL_ATTEMPTS; attempt += 1) {
-        if (controller.signal.aborted) break
-        await new Promise<void>((resolve) => window.setTimeout(resolve, MEDIA_POLL_INTERVAL_MS))
-        if (controller.signal.aborted) break
-        const statusPayload = await appApiGet(taskPath(mode, acceptedTaskId))
-        if (await readResult(statusPayload)) return
-      }
-      updateMessage(conversation.id, assistantId, (message) => ({ ...message, state: 'stopped', error: '任务仍在后台处理中，可稍后继续查询' }), true)
-      setStatus('已保留后台任务')
-      setStatusKind('ready')
+      shouldStartRecovery = true
+      updateMessage(conversation.id, assistantId, (message) => ({ ...message, state: 'streaming', taskId: acceptedTaskId, error: undefined }), true)
+      updateConversationStatus(conversation.id, `${modeLabel(mode)}任务已提交，正在后台处理`, 'working')
+      return
     } catch (creativeError) {
+      if (controller.signal.aborted) {
+        updateMessage(conversation.id, assistantId, (message) => ({
+          ...message,
+          state: 'stopped',
+          taskId: acceptedTaskId || undefined,
+          error: acceptedTaskId ? '任务已提交，可继续查询原任务。' : '已停止等待，可继续查询原提交。',
+        }), true)
+        updateConversationStatus(conversation.id, acceptedTaskId ? '已停止查询，任务仍在后台运行' : '已停止生成', 'ready')
+        return
+      }
       const detail = platformErrorDetail(creativeError)
       let taskId = taskIdFrom(creativeError) || acceptedTaskId
       if (!terminalMessage) terminalMessage = detail.message
@@ -2028,24 +2107,32 @@ function App() {
         updateMessage(conversation.id, assistantId, (message) => ({ ...message, state: 'error', error: detail.message, requestId: detail.requestId }), true)
         restoreCreativeDraft()
         showToast(detail, 'none')
-        setStatus(detail.message)
-        setStatusKind('error')
+        updateConversationStatus(conversation.id, detail.message, 'error')
       } else {
         if (terminalFailure || !taskId) restoreCreativeDraft()
-        updateMessage(conversation.id, assistantId, (message) => ({ ...message, state: terminalFailure ? 'error' : 'stopped', taskId: taskId || undefined, error: terminalFailure ? terminalMessage : taskId ? '任务已提交，可继续查询原任务。' : '提交状态尚未确认，可继续查询原提交。', requestId: detail.requestId }), true)
-        showToast({ message: terminalFailure ? '创作任务未完成，请查看消息中的错误信息。' : taskId ? '创作任务仍在后台处理，可从消息中继续查询。' : '提交结果尚未确认，请从消息中查询原任务，避免重复提交。' }, 'none')
-        setStatus(terminalFailure ? '创作任务失败' : taskId ? '后台任务待查询' : '创作提交状态待确认')
-        setStatusKind(terminalFailure ? 'error' : 'ready')
+        shouldStartRecovery = !terminalFailure && Boolean(taskId)
+        updateMessage(conversation.id, assistantId, (message) => ({ ...message, state: terminalFailure ? 'error' : shouldStartRecovery ? 'streaming' : 'stopped', taskId: taskId || undefined, error: terminalFailure ? terminalMessage : shouldStartRecovery ? undefined : '提交状态尚未确认，可继续查询原提交。', requestId: detail.requestId }), true)
+        if (terminalFailure) {
+          showToast({ message: '创作任务未完成，请查看消息中的错误信息。' }, 'none')
+          updateConversationStatus(conversation.id, '创作任务失败', 'error')
+        } else if (shouldStartRecovery) {
+          updateConversationStatus(conversation.id, `${modeLabel(mode)}任务已提交，正在后台处理`, 'working')
+        } else {
+          showToast({ message: '提交结果尚未确认，请从消息中查询原任务，避免重复提交。' }, 'none')
+          updateConversationStatus(conversation.id, '创作提交状态待确认', 'ready')
+        }
       }
     } finally {
-      if (abortRef.current === controller) abortRef.current = null
-      generatingRef.current = false
-      setGenerating(false)
+      endConversationRun(conversation.id, controller)
+      if (shouldStartRecovery) {
+        const pendingMessage = conversationsRef.current.find((item) => item.id === conversation.id)?.messages.find((message) => message.id === assistantId)
+        if (pendingMessage) startMediaRecovery(conversation.id, pendingMessage)
+      }
     }
   }
 
   const retryCreativeMessage = async (messageId: string) => {
-    if (generating || loading || !activeConversation) return
+    if (!activeConversation || isConversationRunning(activeConversation.id) || loading) return
     const index = activeConversation.messages.findIndex((message) => message.id === messageId)
     const target = activeConversation.messages[index]
     if (index < 0 || !target || target.role !== 'assistant' || target.mode === undefined || target.mode === 'chat' || (target.state !== 'error' && !(target.state === 'stopped' && !target.taskId))) return
@@ -2071,6 +2158,7 @@ function App() {
           && expectedAssetIds.every((assetId, referenceIndex) => draft.references[referenceIndex]?.assetId === assetId))
     if (!draftMatchesSource) {
       setWorkspaceMode(mode)
+      workspaceModeRef.current = mode
       const nextModels = { ...selectedCreativeModelsRef.current, [mode]: model }
       selectedCreativeModelsRef.current = nextModels
       setSelectedCreativeModels(nextModels)
@@ -2121,15 +2209,12 @@ function App() {
     const content = input.trim()
     const conversation = conversationsRef.current.find((item) => item.id === activeIdRef.current)
     const model = selectedModelRef.current
-    if ((!content && !references.length) || !conversation || generating || !model) return
+    if ((!content && !references.length) || !conversation || isConversationRunning(conversation.id) || !model) return
     followMessagesRef.current = true
     let selectedReferences = [...references]
     if (selectedReferences.length) {
-      generatingRef.current = true
-      setGenerating(true)
-      setPreparingAttachments(true)
-      setStatus('正在上传附件...')
-      setStatusKind('working')
+      const preparationRun = beginConversationRun(conversation.id, 'chat', 'preparing')
+      updateConversationStatus(conversation.id, '正在上传附件...', 'working')
       try {
         selectedReferences = await Promise.all(selectedReferences.map(async (reference) => {
           const asset = await uploadReferenceDraft(reference, conversation.id, 'chat')
@@ -2140,20 +2225,15 @@ function App() {
         const key = draftKey(conversation.id, 'chat')
         const draft = draftsRef.current[key] || { input: content, references: selectedReferences }
         const nextDraft = { ...draft, input: content }
-        setReferences(nextDraft.references)
+        if (isDraftVisible(conversation.id, 'chat')) setReferences(nextDraft.references)
         draftsRef.current[key] = nextDraft
         scheduleDraftPersist()
         showToast({ ...detail, message: `附件上传失败：${detail.message}` }, 'none')
-        setStatus(detail.message)
-        setStatusKind('error')
-        generatingRef.current = false
-        setGenerating(false)
-        setPreparingAttachments(false)
+        updateConversationStatus(conversation.id, detail.message, 'error')
+        endConversationRun(conversation.id, preparationRun.controller)
         return
       }
-      generatingRef.current = false
-      setGenerating(false)
-      setPreparingAttachments(false)
+      endConversationRun(conversation.id, preparationRun.controller)
     }
     const userMessage: ChatMessage = {
       id: makeId('message'), role: 'user', content: content.slice(0, MAX_MESSAGE_LENGTH), createdAt: now(), state: 'complete', mode: 'chat',
@@ -2166,8 +2246,8 @@ function App() {
     updateConversations((current) => current.map((item) => item.id === conversation.id
       ? { ...item, mode: 'chat', title: item.messages.some((message) => message.role === 'user') ? item.title : titleFor(userMessage.content), model, updatedAt: now(), messages: [...item.messages, userMessage, assistantMessage].slice(-MAX_MESSAGES) }
       : item), true)
-    setInput('')
-    clearReferenceFiles(selectedReferences)
+    if (isDraftVisible(conversation.id, 'chat')) setInput('')
+    clearReferenceFiles(selectedReferences, conversation.id, 'chat')
     draftsRef.current[draftKey(conversation.id, 'chat')] = { input: '', references: [] }
     scheduleDraftPersist()
     await executeStream(conversation.id, assistantMessage.id, requestMessages.slice(-MAX_MESSAGES), model)
@@ -2190,6 +2270,7 @@ function App() {
     selectedModelRef.current = model
     setSelectedModel(model)
     setWorkspaceMode('chat')
+    workspaceModeRef.current = 'chat'
     const draft = draftsRef.current[draftKey(conversation.id, 'chat')] || { input: '', references: [] }
     setInput(draft.input)
     setReferences(draft.references)
@@ -2197,7 +2278,7 @@ function App() {
   }
 
   const startEditMessage = (message: ChatMessage) => {
-    if (generating || message.role !== 'user' || !isChatMessage(message, activeConversation?.mode) || !message.content.trim()) return
+    if ((activeConversation && isConversationRunning(activeConversation.id)) || message.role !== 'user' || !isChatMessage(message, activeConversation?.mode) || !message.content.trim()) return
     setSettingsOpen(false)
     setModelMenuOpen(false)
     setEditingMessageId(message.id)
@@ -2223,7 +2304,7 @@ function App() {
 
   const submitEditedMessage = async (messageId: string) => {
     const prompt = editingContent.trim()
-    if (generating || loading || !prompt || !activeConversation) return
+    if ((activeConversation && isConversationRunning(activeConversation.id)) || loading || !prompt || !activeConversation) return
     const index = activeConversation.messages.findIndex((message) => message.id === messageId && message.role === 'user' && isChatMessage(message, activeConversation.mode))
     if (index < 0) return
     const originalMessage = activeConversation.messages[index]
@@ -2267,7 +2348,7 @@ function App() {
   }
 
   const retryMessage = async (messageId: string) => {
-    if (generating || !activeConversation) return
+    if (!activeConversation || isConversationRunning(activeConversation.id)) return
     const index = activeConversation.messages.findIndex((message) => message.id === messageId)
     const target = activeConversation.messages[index]
     if (index < 0 || !target || target.role !== 'assistant' || !isChatMessage(target, activeConversation.mode) || target.media?.length) return
@@ -2284,7 +2365,7 @@ function App() {
     await executeStream(activeConversation.id, assistantMessage.id, requestMessages, model)
   }
 
-  const stopGeneration = () => abortRef.current?.abort()
+  const stopGeneration = () => activeRun?.controller.abort()
 
   const agentHost = React.useMemo(() => ({
     snapshot: () => {
@@ -2301,13 +2382,14 @@ function App() {
       }
     },
     createConversation: (model?: string) => {
-      if (generatingRef.current) throw Object.assign(new Error('正在生成回复，请完成或停止后再新建对话'), { code: 'CHAT_BUSY', executionStarted: false })
+      saveActiveDraft()
       const selected = preferredModel(modelsRef.current, model || selectedModelRef.current)
       const conversation = createConversation(selected || modelId(modelsRef.current[0] || {}))
-      updateConversations(current => [conversation, ...current].slice(0, MAX_CONVERSATIONS), true)
       setActiveId(conversation.id)
       activeIdRef.current = conversation.id
+      updateConversations(current => [conversation, ...current], true)
       setWorkspaceMode('chat')
+      workspaceModeRef.current = 'chat'
       selectedModelRef.current = selected
       setSelectedModel(selected)
       setEditingMessageId('')
@@ -2321,7 +2403,7 @@ function App() {
     sendMessage: async (conversationId: string, content: string, model: string, signal: AbortSignal) => {
       const conversation = conversationsRef.current.find(item => item.id === conversationId)
       if (!conversation) throw Object.assign(new Error('会话不存在'), { code: 'CHAT_NOT_FOUND', executionStarted: false })
-      if (generatingRef.current) throw Object.assign(new Error('已有消息正在生成，请先停止'), { code: 'CHAT_BUSY', executionStarted: false })
+      if (isConversationRunning(conversationId)) throw Object.assign(new Error('当前对话已有任务正在运行，请等待完成或先停止'), { code: 'CHAT_BUSY', executionStarted: false })
       const userMessage: ChatMessage = { id: makeId('message'), role: 'user', content: content.slice(0, MAX_MESSAGE_LENGTH), createdAt: now(), state: 'complete', mode: 'chat' }
       const assistantMessage: ChatMessage = { id: makeId('message'), role: 'assistant', content: '', createdAt: now(), state: 'streaming', mode: 'chat' }
       const requestMessages = [...conversation.messages.filter(message => !message.mode || message.mode === 'chat'), userMessage]
@@ -2334,10 +2416,10 @@ function App() {
       const next = conversationsRef.current.find(item => item.id === conversation.id) || conversation
       return { conversation: next, assistantMessageId: assistantMessage.id, status: result?.state || 'completed' }
     },
-    stopGeneration: () => {
-      const stopped = Boolean(abortRef.current)
-      abortRef.current?.abort()
-      return { stopped }
+    isConversationRunning,
+    stopGeneration: (conversationId?: string) => {
+      const targetId = conversationId || activeIdRef.current
+      return { stopped: targetId ? conversationRunsRef.current.stop(targetId) : false }
     },
   }), [updateConversations])
 
@@ -2556,7 +2638,7 @@ function App() {
   }
 
   const retryReference = async (reference: DraftReference) => {
-    if (generatingRef.current || !activeIdRef.current) return
+    if (!activeIdRef.current || isConversationRunning(activeIdRef.current)) return
     const conversationId = activeIdRef.current
     const mode = activeMode
     updateDraftReference(conversationId, mode, reference.id, (current) => ({ ...current, uploadState: 'uploading', uploadError: undefined }))
@@ -2731,26 +2813,27 @@ function App() {
             className={`workspace-mode-button ${activeMode === item.id || item.id === 'music' && activeMode === 'voice' ? 'selected' : ''}`}
             aria-pressed={activeMode === item.id || item.id === 'music' && activeMode === 'voice'}
             onClick={() => changeMode(item.id === 'music' && !creativeModels.music.length && creativeModels.voice.length ? 'voice' : item.id)}
-            disabled={generating || loading}
+            disabled={loading}
           >
             <span className="workspace-mode-symbol" aria-hidden="true">{item.symbol}</span>
             <span>{item.label}</span>
             {(activeMode === item.id || item.id === 'music' && activeMode === 'voice') && <span className="workspace-mode-current" aria-hidden="true">当前</span>}
           </button>)}
         </nav>
-        <button className="new-chat" type="button" onClick={newConversation} disabled={loading || generating}>
+        <button className="new-chat" type="button" onClick={newConversation} disabled={loading}>
           <span aria-hidden="true">＋</span> 新建{modeLabel(activeMode)}
         </button>
         <div className="conversation-label"><span>最近会话</span><small>{visibleConversations.length}</small></div>
         <div className="conversation-list">
           {visibleConversations.map((conversation) => {
             const kind = conversationKind(conversation)
+            const conversationRunning = isConversationRunning(conversation.id)
             return <div className={`conversation-item ${conversation.id === activeId ? 'active' : ''}`} key={conversation.id}>
               <button className="conversation-select" type="button" onClick={() => selectConversation(conversation.id)}>
                 <span className="conversation-symbol" aria-hidden="true">{kind === 'mixed' ? '✦' : isAudioMode(kind) ? '♫' : CREATIVE_MODES.find((item) => item.id === kind)?.symbol || '◌'}</span>
-                <span className="conversation-text"><strong>{conversation.title}</strong><small>{conversation.messages.length ? `${conversationKindLabel(kind)} · ${formatConversationDate(conversation.updatedAt)}` : '空白对话'}</small></span>
+                <span className="conversation-text"><strong>{conversation.title}</strong><small>{conversationRunning && <><span className="conversation-running-label">运行中</span> · </>}{conversation.messages.length ? `${conversationKindLabel(kind)} · ${formatConversationDate(conversation.updatedAt)}` : '空白对话'}</small></span>
               </button>
-              <button className="delete-conversation" type="button" onClick={() => requestRemoveConversation(conversation.id)} disabled={generating} title="删除对话" aria-label={`删除对话：${conversation.title}`}>×</button>
+              <button className="delete-conversation" type="button" onClick={() => requestRemoveConversation(conversation.id)} disabled={conversationRunning} title="删除对话" aria-label={`删除对话：${conversation.title}`}>×</button>
             </div>
           })}
           {!visibleConversations.length && <p className="sidebar-empty">该类型还没有会话</p>}
@@ -2773,7 +2856,7 @@ function App() {
             <button ref={taskTrayTriggerRef} className="task-tray-trigger" type="button" onClick={() => setTaskTrayOpen(true)} aria-haspopup="dialog" aria-expanded={taskTrayOpen} aria-label={`创作任务，${creativeTasks.length} 项待处理任务`}>
               <span aria-hidden="true">◷</span> 创作任务{creativeTasks.length > 0 && <b>{creativeTasks.length}</b>}
             </button>
-            <div className={`status-chip ${visibleStatusKind}`}><i />{statusKind === 'working' ? '生成中' : hasConnectionError ? '需要处理' : statusKind === 'loading' ? '连接中' : noModelsForMode ? `暂无${modeLabel(activeMode)}模型` : '已就绪'}</div>
+            <div className={`status-chip ${runningConversationCount ? 'working' : visibleStatusKind}`}><i />{runningConversationCount ? generating ? `${runningConversationCount} 个会话运行中` : '其他会话运行中' : statusKind === 'working' ? '生成中' : hasConnectionError ? '需要处理' : statusKind === 'loading' ? '连接中' : noModelsForMode ? `暂无${modeLabel(activeMode)}模型` : '已就绪'}</div>
           </div>
         </header>
 
@@ -3071,7 +3154,7 @@ function App() {
             {creativeTasks.map((task) => <article className="task-tray-item" key={`${task.conversationId}:${task.messageId}`}>
               <div className={`task-tray-icon ${task.mode}`} aria-hidden="true">{isAudioMode(task.mode) ? '♫' : task.mode === 'image' ? '▧' : '▷'}</div>
               <div className="task-tray-copy"><div className="task-tray-item-head"><strong>{modeLabel(task.mode)}</strong><span className={task.status}>{task.status === 'failed' ? '失败' : '待恢复'}</span></div><p>{task.prompt || '未填写创作描述'}</p><small>{task.conversationTitle}</small></div>
-              <div className="task-tray-actions"><button type="button" onClick={() => openCreativeTask(task)} disabled={generating}>回到对话</button>{task.status === 'pending' && <button type="button" onClick={() => openCreativeTask(task, 'query')} disabled={generating}>继续查询</button>}{task.status === 'failed' && <button type="button" onClick={() => openCreativeTask(task, 'edit')} disabled={generating}>重新编辑</button>}{task.status === 'pending' && task.taskId && task.mode !== 'image' && <button type="button" className="task-cancel" onClick={() => void cancelCreativeTask(task)} disabled={generating}>取消</button>}</div>
+              <div className="task-tray-actions"><button type="button" onClick={() => openCreativeTask(task)}>回到对话</button>{task.status === 'pending' && <button type="button" onClick={() => openCreativeTask(task, 'query')} disabled={isConversationRunning(task.conversationId)}>继续查询</button>}{task.status === 'failed' && <button type="button" onClick={() => openCreativeTask(task, 'edit')} disabled={isConversationRunning(task.conversationId)}>重新编辑</button>}{task.status === 'pending' && task.taskId && task.mode !== 'image' && <button type="button" className="task-cancel" onClick={() => void cancelCreativeTask(task)} disabled={isConversationRunning(task.conversationId)}>取消</button>}</div>
             </article>)}
           </div>
         </section>

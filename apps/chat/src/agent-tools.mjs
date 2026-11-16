@@ -223,8 +223,8 @@ export function registerAgentTools(registry, handlers) {
   })
   register({
     "name": "stop_generation",
-    "title": "停止当前回复生成",
-    "description": "停止当前回复生成",
+    "title": "停止指定对话的生成",
+    "description": "停止指定会话的生成或查询；不传会话编号时停止当前会话",
     "access": "write",
     "targets": [
       "web",
@@ -239,6 +239,11 @@ export function registerAgentTools(registry, handlers) {
           "maxLength": 128
         },
         "expected_revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "conversation_id": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128

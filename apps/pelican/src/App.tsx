@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { AlertCircle, Check, CheckCircle2, ChevronDown, Feather, Info, Loader2, RefreshCw, Send, Sparkles, X } from 'lucide-react'
-import { AppSdkError, createAppClient, type AppSession } from '@ducking-mind/proxy-app-sdk'
+import { AppSdkError, createAppClient, readAppSessionFromStorage, type AppSession } from '@ducking-mind/proxy-app-sdk'
 import appManifest from '../manifest.json'
+import { discardStalePelicanSessions, pelicanSessionEndedCode, refreshPelicanAppSession, refreshPelicanDevelopmentSession } from './pelican-session'
 import { mergeGalleryItems, type GalleryItem } from './gallery-storage'
 import {
   generationTaskStorageKeys,
@@ -13,115 +14,49 @@ import {
 } from './gateway'
 import './styles.css'
 
-// Development and Electron keep their host-owned authentication flows. A
-// published browser app exchanges its Portal device cookie for its own session.
+// A published browser app owns its Portal exchange and login flow. Electron
+// keeps the credential-owning host bridge; local development uses the CLI's
+// development-session endpoint.
 const electronHost = typeof window !== 'undefined' && Boolean((window as Window & { proxyApp?: unknown }).proxyApp)
-const EXPLICIT_LOGOUT_KEY = 'proxy-app:explicit-logout'
-function explicitPortalLogout() {
-  try { return localStorage.getItem(EXPLICIT_LOGOUT_KEY) === '1' } catch { return false }
-}
-async function exchangeAppSession(): Promise<AppSession> {
-  if (explicitPortalLogout()) {
-    throw new AppSdkError('APP_LOGIN_REQUIRED', '请先登录平台账户。', undefined, 401)
-  }
-  let workspaceID = ''
-  try {
-    const stored = JSON.parse(localStorage.getItem('workspace-store') || 'null') as { state?: { activeWorkspaceId?: unknown } } | null
-    if (typeof stored?.state?.activeWorkspaceId === 'string') workspaceID = stored.state.activeWorkspaceId
-  } catch { /* The server defaults to the signed-in user's personal workspace. */ }
-  const response = await fetch(`/api/market/apps/${encodeURIComponent(appManifest.id)}/sessions`, {
-    method: 'POST',
-    credentials: 'same-origin',
-    cache: 'no-store',
-    redirect: 'error',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(workspaceID ? { 'X-Workspace-ID': workspaceID } : {}),
-    },
-    body: JSON.stringify({ expected_version: appManifest.version }),
-  })
-  const payload = record(await response.json().catch(() => null))
-  if (!response.ok) {
-    throw new AppSdkError(
-      typeof payload?.code === 'string' ? payload.code : 'APP_SESSION_EXCHANGE_FAILED',
-      typeof payload?.message === 'string' ? payload.message : typeof payload?.error === 'string' ? payload.error : '无法获取应用会话。',
-      undefined,
-      response.status,
-      payload,
-    )
-  }
-  const session = record(payload?.data)
-  const aliases = Array.isArray(session?.app_aliases) ? session.app_aliases : []
-  if (!session
-    || typeof session.session_id !== 'string'
-    || typeof session.access_token !== 'string'
-    || !session.access_token.startsWith('ast_')
-    || typeof session.gateway_url !== 'string'
-    || typeof session.app_id !== 'string'
-    || typeof session.app_slug !== 'string'
-    || typeof session.app_version !== 'string'
-    || session.app_version !== appManifest.version
-    || !(session.app_id === appManifest.id || session.app_slug === appManifest.id || aliases.includes(appManifest.id))) {
-    throw new AppSdkError('APP_SESSION_INVALID', '平台返回的应用会话无效。')
-  }
-  return session as unknown as AppSession
-}
-async function exchangeDevelopmentAppSession(): Promise<AppSession> {
-  if (explicitPortalLogout()) {
-    throw new AppSdkError('APP_LOGIN_REQUIRED', '请先登录平台账户。', undefined, 401)
-  }
-  let workspaceID = ''
-  try {
-    const stored = JSON.parse(localStorage.getItem('workspace-store') || 'null') as { state?: { activeWorkspaceId?: unknown } } | null
-    if (typeof stored?.state?.activeWorkspaceId === 'string') workspaceID = stored.state.activeWorkspaceId
-  } catch { /* The server defaults to the signed-in user's personal workspace. */ }
-  const response = await fetch('/__proxy-app/auth/session', {
-    method: 'POST',
-    credentials: 'same-origin',
-    cache: 'no-store',
-    redirect: 'error',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(workspaceID ? { 'X-Workspace-ID': workspaceID } : {}),
-    },
-    body: JSON.stringify({ expected_version: appManifest.version }),
-  })
-  const payload = record(await response.json().catch(() => null))
-  const requestId = response.headers.get('x-request-id') || undefined
-  if (!response.ok) {
-    throw new AppSdkError(
-      typeof payload?.code === 'string' ? payload.code : 'APP_SESSION_EXCHANGE_FAILED',
-      typeof payload?.message === 'string' ? payload.message : typeof payload?.error === 'string' ? payload.error : '无法获取本地开发应用会话。',
-      requestId,
-      response.status,
-      payload,
-    )
-  }
-  const session = record(payload?.data)
-  const aliases = Array.isArray(session?.app_aliases) ? session.app_aliases : []
-  if (!session
-    || typeof session.session_id !== 'string'
-    || typeof session.access_token !== 'string'
-    || !session.access_token.startsWith('ast_')
-    || typeof session.app_id !== 'string'
-    || typeof session.app_slug !== 'string'
-    || typeof session.app_version !== 'string'
-    || session.app_version !== appManifest.version
-    || !(session.app_id === appManifest.id || session.app_slug === appManifest.id || aliases.includes(appManifest.id))) {
-    throw new AppSdkError('APP_SESSION_INVALID', '平台返回的本地开发会话无效。', requestId, 502)
-  }
-  return { ...session, gateway_url: '/v1' } as unknown as AppSession
-}
+const directBrowserRuntime = !electronHost && (
+  !import.meta.env.DEV || import.meta.env.VITE_PELICAN_AUTH_E2E === '1'
+)
+if (!electronHost) discardStalePelicanSessions(appManifest.id, appManifest.version)
+const appSession = !electronHost ? readAppSessionFromStorage(appManifest.id) : undefined
+let runtimeClient: { session: () => AppSession | null } | undefined
+const refreshSession = !electronHost
+  ? async () => {
+      const previousScope = runtimeClient?.session()?.account_scope
+      try {
+        const next = directBrowserRuntime ? await refreshPelicanAppSession() : await refreshPelicanDevelopmentSession()
+        if (previousScope && next.account_scope && next.account_scope !== previousScope) {
+          window.dispatchEvent(new CustomEvent('proxy-app:session-ended', {
+            detail: { appId: appManifest.id, accountScope: next.account_scope, code: 'APP_ACCOUNT_CHANGED' },
+          }))
+          throw Object.assign(new Error('Pelican 账户已切换，请重新确认登录状态。'), { code: 'APP_ACCOUNT_CHANGED', status: 409 })
+        }
+        return next
+      } catch (error) {
+        const code = pelicanSessionEndedCode(error)
+        if (code) {
+          window.dispatchEvent(new CustomEvent('proxy-app:session-ended', {
+            detail: { appId: appManifest.id, code },
+          }))
+        }
+        throw error
+      }
+    }
+  : undefined
 const app = createAppClient(appManifest.id, {
-  runtime: import.meta.env.DEV ? 'local' : electronHost ? 'electron' : 'direct',
+  runtime: directBrowserRuntime ? 'direct' : electronHost ? 'electron' : 'local',
+  ...(appSession ? { appSession } : {}),
   portalURL: import.meta.env.DEV ? (import.meta.env.VITE_PROXY_PORTAL_URL || 'https://www.duckingmind.com') : window.location.origin,
   appVersion: appManifest.version,
-  ...(import.meta.env.DEV
-    ? { refreshAppSession: exchangeDevelopmentAppSession }
-    : !electronHost ? { refreshAppSession: exchangeAppSession } : {}),
-  localDevelopment: import.meta.env.DEV,
+  ...(refreshSession ? { refreshAppSession: refreshSession } : {}),
+  localDevelopment: !directBrowserRuntime && import.meta.env.DEV,
   localAppVersion: appManifest.version,
 })
+runtimeClient = app
 const PROMPT = '创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试'
 const GALLERY_PREFIX = 'pelican/results/'
 const GALLERY_PAGE_SIZE = 100
@@ -149,8 +84,8 @@ type AppFunctionTask<T = unknown> = {
 }
 type GenerationTaskResult = { saved?: boolean; item_id?: string; model?: string; reasoning_effort?: string; request_id?: string }
 
-const AUTH_ERROR_CODES = new Set(['APP_LOGIN_REQUIRED', 'APP_LOGIN_POPUP_BLOCKED', 'APP_LOGIN_TIMEOUT', 'APP_LOGIN_FAILED', 'APP_LOGIN_SESSION_EXPIRED', 'APP_LOGIN_TOKEN_INVALID', 'APP_LOGIN_STATE_INVALID', 'DEVICE_TOKEN_INVALID', 'insufficient_scope', 'APP_PERMISSION_DENIED'])
-const SESSION_ERROR_CODES = new Set(['APP_LOGIN_REQUIRED', 'APP_LOGIN_SESSION_EXPIRED', 'APP_LOGIN_NOT_ALLOWED', 'APP_SESSION_EXPIRED', 'APP_SESSION_INVALID', 'APP_AUTH_CHANGED', 'APP_ACCOUNT_CHANGED'])
+const AUTH_ERROR_CODES = new Set(['APP_LOGIN_REQUIRED', 'APP_LOGIN_POPUP_BLOCKED', 'APP_LOGIN_TIMEOUT', 'APP_LOGIN_FAILED', 'APP_LOGIN_CANCELLED', 'APP_LOGIN_NOT_ALLOWED', 'APP_LOGIN_SESSION_EXPIRED', 'APP_LOGIN_TOKEN_INVALID', 'APP_LOGIN_STATE_INVALID', 'APP_LOGIN_UNAVAILABLE', 'DEVICE_TOKEN_INVALID', 'APP_SESSION_AUTH_REQUIRED', 'APP_SESSION_EXPIRED', 'APP_SESSION_INVALID', 'APP_SESSION_REVOKED', 'APP_ACCOUNT_CHANGED', 'insufficient_scope', 'APP_PERMISSION_DENIED'])
+const SESSION_ERROR_CODES = new Set(['APP_LOGIN_REQUIRED', 'APP_LOGIN_SESSION_EXPIRED', 'APP_LOGIN_NOT_ALLOWED', 'DEVICE_TOKEN_INVALID', 'APP_SESSION_AUTH_REQUIRED', 'APP_SESSION_EXPIRED', 'APP_SESSION_INVALID', 'APP_SESSION_REVOKED', 'APP_AUTH_CHANGED', 'APP_ACCOUNT_CHANGED'])
 
 function record(value: unknown): Record<string, unknown> | null { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null }
 function modelsOf(value: unknown): Model[] {
@@ -362,8 +297,14 @@ function errorDetail(error: unknown): ErrorDetail {
           ? '平台尚未登记当前 manifest 版本。请停止并重新运行 yarn dev，让 CLI 重新登记本地开发版本。'
           : e.code === 'APP_SESSION_CSRF_REJECTED'
             ? 'Portal 与 Admin API 的本地地址不匹配，平台拒绝了换取应用会话的请求。请检查 PROXY_PORTAL_URL 和 Admin API 的 Portal 地址配置。'
-      : e.code === 'DEVICE_TOKEN_INVALID' || e.code === 'APP_LOGIN_REQUIRED'
+      : e.code === 'DEVICE_TOKEN_INVALID' || e.code === 'APP_SESSION_AUTH_REQUIRED' || e.code === 'APP_LOGIN_REQUIRED'
         ? '请登录平台账户后重试，登录成功后应用会自动获取新的会话。'
+      : e.code === 'APP_ACCOUNT_CHANGED'
+        ? '平台账户已切换，Pelican 已暂停旧账户任务；请重新登录后继续。'
+      : e.code === 'APP_SESSION_REFRESH_FAILED'
+        ? 'Pelican 登录服务暂时不可用，请稍后重试。'
+      : e.code === 'APP_SESSION_EXCHANGE_FAILED'
+        ? 'Pelican 登录服务暂时不可用，请稍后重试。'
       : e.message || '请求失败，请检查平台连接和可用模型。'
   return { message, requestId: e.requestId, code: e.code }
 }
@@ -414,7 +355,7 @@ function storageReadToast(cause: unknown): ErrorDetail {
       message: '平台 KV 读取被拒绝，当前没有可展示的生成结果。请更新平台服务并重新打开应用，获取包含 KV 能力的新会话。',
     }
   }
-  if (detail.code === 'APP_SESSION_EXPIRED' || detail.code === 'APP_SESSION_INVALID' || detail.code === 'APP_AUTH_CHANGED') {
+  if (detail.code === 'APP_SESSION_AUTH_REQUIRED' || detail.code === 'DEVICE_TOKEN_INVALID' || detail.code === 'APP_SESSION_EXPIRED' || detail.code === 'APP_SESSION_INVALID' || detail.code === 'APP_SESSION_REVOKED' || detail.code === 'APP_AUTH_CHANGED') {
     return { ...detail, message: '平台会话已失效，当前没有可展示的生成结果。请重新打开应用或登录平台。' }
   }
   return { ...detail, message: `平台 KV 暂时无法读取，当前没有可展示的生成结果：${detail.message}` }
@@ -559,6 +500,29 @@ export default function App() {
     submissionAbortRef.current?.abort()
   }, [])
 
+  useEffect(() => {
+    const sessionEnded = (event: Event) => {
+      const detail = (event as CustomEvent<{ appId?: string; code?: string }>).detail
+      if (!detail || detail.appId !== appManifest.id) return
+      submissionAbortRef.current?.abort()
+      currentUserIdRef.current = ''
+      setSessionReady(false)
+      setModels([])
+      setSelectedModel('')
+      setSelectedReasoning('')
+      setGallery([])
+      setStatus('error')
+      showToast({
+        code: detail.code,
+        message: detail.code === 'APP_ACCOUNT_CHANGED'
+          ? '平台账户已切换，Pelican 已暂停旧账户任务；请重新登录后继续。'
+          : 'Pelican 登录状态已失效，请重新登录后继续。',
+      }, 'error', true)
+    }
+    window.addEventListener('proxy-app:session-ended', sessionEnded)
+    return () => window.removeEventListener('proxy-app:session-ended', sessionEnded)
+  }, [])
+
   // Remove results written by older builds. The current app never reads or
   // writes gallery data from browser storage; results come only from the KV API.
   useEffect(() => {
@@ -638,7 +602,7 @@ export default function App() {
 
   useEffect(() => {
     if (!sessionReady || !activeTask) return
-    if (activeTask.userId && currentUserIdRef.current && activeTask.userId !== currentUserIdRef.current) return
+    if (activeTask.userId && activeTask.userId !== currentUserIdRef.current) return
     const controller = new AbortController()
     let active = true
 

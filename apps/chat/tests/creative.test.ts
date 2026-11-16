@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   assetsFromResponse,
   creativeReferenceTransport,
+  mediaSubmissionHeaders,
   imageAspectRatios,
   imageGenerationParameters,
   imageOptions,
@@ -40,6 +41,15 @@ test('reference transport follows the operation lifetime rather than file size',
   assert.equal(creativeReferenceTransport('image'), 'operation')
   assert.equal(creativeReferenceTransport('chat'), 'cos')
   assert.equal(creativeReferenceTransport('video'), 'cos')
+})
+
+test('image submissions request async task responses while keeping idempotency for every media mode', () => {
+  assert.deepEqual(mediaSubmissionHeaders('image', 'image-key'), {
+    'Idempotency-Key': 'image-key', Prefer: 'respond-async',
+  })
+  assert.deepEqual(mediaSubmissionHeaders('video', 'video-key'), { 'Idempotency-Key': 'video-key' })
+  assert.deepEqual(mediaSubmissionHeaders('music', 'music-key'), { 'Idempotency-Key': 'music-key' })
+  assert.deepEqual(mediaSubmissionHeaders('voice', 'voice-key'), { 'Idempotency-Key': 'voice-key' })
 })
 
 test('model options read declared parameters and safe duration ranges', () => {

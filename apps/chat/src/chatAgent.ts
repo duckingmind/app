@@ -40,7 +40,8 @@ export type ChatAgentHost = {
   snapshot(): ChatAgentSnapshot
   createConversation(model: string | undefined): ChatAgentConversation
   sendMessage(conversationId: string, content: string, model: string, signal: AbortSignal): Promise<{ conversation: ChatAgentConversation; assistantMessageId: string; status: string }>
-  stopGeneration(): { stopped: boolean }
+  isConversationRunning?: (conversationId: string) => boolean
+  stopGeneration(conversationId?: string): { stopped: boolean }
 }
 type Input = Record<string, unknown>
 type Context = Pick<AgentInvocationContext, 'signal'>
@@ -155,12 +156,18 @@ export function registerChatAgent(host: ChatAgentHost) {
     const snapshot = requireReady(host); const conversationId = asString(input.conversation_id, 'conversation_id', 128); const content = asString(input.content, 'content', 24000)
     const model = input.model === undefined ? (snapshot.conversations.find(item => item.id === conversationId)?.model || snapshot.selectedModel) : asString(input.model, 'model', 200)
     if (!model || !snapshot.models.some(item => item.id === model)) throw Object.assign(new Error('模型不可用'), { code: 'CHAT_INVALID_INPUT', executionStarted: false })
-    if (snapshot.generating) throw Object.assign(new Error('已有消息正在生成，请等待完成或先停止'), { code: 'CHAT_BUSY', executionStarted: false, retryable: true, nextAction: { type: 'wait' } })
+    if (host.isConversationRunning ? host.isConversationRunning(conversationId) : snapshot.generating) {
+      throw Object.assign(new Error('当前对话已有消息正在生成，请等待完成或先停止'), { code: 'CHAT_BUSY', executionStarted: false, retryable: true, nextAction: { type: 'wait' } })
+    }
     const result = await host.sendMessage(conversationId, content, model, context.signal)
     return { revision: host.snapshot().revision, ...result, conversation: projectAgentConversation(result.conversation as ChatAgentConversation & { messages: AgentMessageLike[] }) }
   })
-  write('stop_generation', async () => {
-    const result = host.stopGeneration()
+  write('stop_generation', async (input) => {
+    const conversationId = input.conversation_id === undefined ? undefined : asString(input.conversation_id, 'conversation_id', 128)
+    if (conversationId && !host.snapshot().conversations.some(item => item.id === conversationId)) {
+      throw Object.assign(new Error('会话不存在'), { code: 'CHAT_NOT_FOUND', executionStarted: false })
+    }
+    const result = host.stopGeneration(conversationId)
     return { revision: host.snapshot().revision, ...result }
   })
   const disposers = registerAgentTools({

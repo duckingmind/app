@@ -17,7 +17,7 @@ test('task generates through Gateway and persists the result with task idempoten
   const html = '<!doctype html><html><body><svg><circle cx="4" cy="4" r="3"/></svg></body></html>'
   const context = {
     appId: 'pelican',
-    appVersion: '0.3.7',
+    appVersion: '0.3.8',
     user: { id: 'user-1', name: 'Tester' },
     requestId: 'task-123-attempt-1',
     reportProgress: async (value: { percent?: number; message?: string }) => { progress.push(value) },

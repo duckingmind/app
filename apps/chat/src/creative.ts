@@ -385,6 +385,14 @@ export function taskPath(mode: Exclude<CreativeMode, 'chat'>, id: string) {
   return `/music/tasks/${safeID}`
 }
 
+/** Request durable task responses for image work so the UI can poll independently. */
+export function mediaSubmissionHeaders(mode: Exclude<CreativeMode, 'chat'>, idempotencyKey: string) {
+  return {
+    'Idempotency-Key': idempotencyKey,
+    ...(mode === 'image' ? { Prefer: 'respond-async' } : {}),
+  }
+}
+
 export function taskCancelPath(mode: Exclude<CreativeMode, 'chat'>, id: string) {
   const safeID = encodeURIComponent(id)
   if (mode === 'image') return ''

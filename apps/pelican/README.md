@@ -6,7 +6,7 @@ Pelican Probe 通过 Gateway 持久任务生成 HTML/SVG 动画，并把结果�
 
 浏览器通过 Proxy App SDK 的 `/v1/app-runtime/tasks` 提交、查询和取消任务。提交请求只等 Gateway 持久化任务并返回 task ID；模型调用在此之后由 Runtime Host 执行。前端状态轮询与提交分离，只负责显示进度和取回已保存结果。正式环境使用已发布版本，本地开发使用登记到草稿版本的 `functions.task` 源码；CLI 开发者授权只产生该应用/版本的本地预览许可，应用用户仍用自己的 Portal 账户获得自己的 App Session。任务函数通过 Gateway 调用模型和共享存储接口。
 
-任务函数最多执行两次，以便恢复一次瞬时失败；任务重试会复用原任务幂等键。上游若已处理请求但响应在传输中丢失，第二次执行仍可能产生重复模型调用或费用，是否去重取决于上游是否支持该幂等键。当前应用版本为 `0.3.7`；本地开发需重启 CLI 重新登记草稿版本，生产环境需发布此版本。
+任务函数最多执行两次，以便恢复一次瞬时失败；任务重试会复用原任务幂等键。上游若已处理请求但响应在传输中丢失，第二次执行仍可能产生重复模型调用或费用，是否去重取决于上游是否支持该幂等键。当前应用版本为 `0.3.8`；本地开发需重启 CLI 重新登记草稿版本，生产环境需发布此版本。
 
 开发和生产使用同一条任务链路。Vite 只负责提供页面并把浏览器请求代理到 Gateway，不执行任务。CLI 在本地开发登记时发送 `runtime/task.mjs` 到平台并保存到对应草稿版本；构建产物中的同一文件会随应用 ZIP 上传。
 
@@ -14,9 +14,9 @@ Gateway 接受任务后，即使关闭页面也会继续执行。页面仅在任
 
 ## 生产环境登录与启动
 
-Pelican 的生产入口由应用静态资源路由直接返回 `index.html`。页面发现当前标签页没有可用的 App Session 时会打开 Portal 登录弹窗；Portal 使用 HttpOnly 设备 Cookie 向 `/api/market/apps/pelican/sessions` 换取绑定 Pelican、当前发布版本和所选工作区的 Gateway App Session，再通过校验过的 `postMessage` 交回应用标签页。Cookie 留在 Portal，应用只得到自己的 App Session。
+Pelican 的生产入口由应用静态资源路由直接返回 `index.html`，不依赖平台应用启动页完成登录或权限判断。页面先读取当前标签页的 App Session；没有有效会话时，Pelican 使用同源 HttpOnly 设备授权向 `/api/market/apps/pelican/sessions` 换取绑定 Pelican、当前发布版本和所选工作区的 Gateway App Session。设备授权过期后，用户可在 Pelican 内打开 Portal 登录弹窗，Portal 完成账户登录并把 Pelican 专属会话交回当前标签页。Cookie 留在 Portal，应用只得到自己的 App Session。
 
-换票接口只接受同源 JSON POST，并在服务端根据 URL 中的应用身份解析当前已发布版本；请求体不能选择 `app_id`、用户或工作区。App Session 过期后 Pelican 使用 Portal Cookie 重新换票；若 Cookie 缺失或无效，用户先在 Portal 登录，Portal 会设置新的 HttpOnly Cookie 后重试。Gateway 任务、模型请求、用户资料和共享画廊仍由 App Session 授权，并继续通过 Gateway 执行。
+换票接口只接受同源 JSON POST，并在服务端根据 URL 中的应用身份解析当前已发布版本；请求体不能选择 `app_id`、用户或工作区。短期 App Session 过期后 Pelican 自动换票；若设备授权失效，则在应用内显示重新登录操作。账户切换会暂停当前账户的数据同步和任务跟踪，并保留待恢复任务状态；重新登录后按服务端账户身份恢复或隔离状态。临时会话接口故障可重试，应用权限或版本问题单独提示。Gateway 任务、模型请求、用户资料和共享画廊仍由 App Session 授权，并继续通过 Gateway 执行。
 
 ## 本地开发
 

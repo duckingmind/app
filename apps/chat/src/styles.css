@@ -62,6 +62,7 @@ button:focus-visible, select:focus-visible, .attach-button:focus-within, .refere
 .conversation-text strong, .conversation-text small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-text strong { color: #334155; font-size: 13px; font-weight: 600; }
 .conversation-text small { margin-top: 4px; color: #a0abb2; font-size: 11px; }
+.conversation-running-label { color: #d97706; font-weight: 700; }
 .delete-conversation { width: 36px; border: 0; color: #a8b2b9; background: transparent; font-size: 17px; opacity: 0; transition: opacity .18s ease, color .18s ease; }
 .conversation-item:hover .delete-conversation, .conversation-item:focus-within .delete-conversation { opacity: 1; }
 .delete-conversation:hover { color: #be123c; }
