@@ -4,7 +4,7 @@
 
 - `proxy-app-sdk/`：面向平台应用的 TypeScript SDK。
 - `cli/`：`proxy-app` 命令行工具。
-- `apps/*`：可直接运行的 Chat、Design 和 Pelican 子应用；Canvas 的兼容文档与注册信息仍保留在仓库中，但其源码不属于本工作区。
+- `apps/*`：可直接运行的 Chat 和 Pelican 示例。Pelican 展示了带服务端任务函数的应用结构。
 - `docs/*`：应用 manifest、API 和发布规范。
 
 CLI、SDK、示例应用和公开文档中明确标记的代码采用 MIT 许可证。`desktop/`、
@@ -17,7 +17,7 @@ CLI、SDK、示例应用和公开文档中明确标记的代码采用 MIT 许可
 
 - Node.js 22.18 或更高版本
 - npm
-- 在兼容的 Proxy 平台部署上拥有账号和应用，用于需要登录的开发与发布流程
+- 在兼容的 duckingmind 平台部署上拥有账号和应用，用于需要登录的开发与发布流程
 
 ## 快速开始
 
@@ -55,11 +55,14 @@ npm install --global @ducking-mind/proxy-app-cli
 
 ## 创建并运行应用
 
-初始化应用目录，然后启动开发服务：
+在工作区或安装 CLI 后创建应用项目。新应用使用 `create` 在平台上登记，管理凭证见下方说明。
 
 ```bash
 npx proxy-app init apps/my-app --name "My App"
-npx proxy-app dev apps/my-app --port 5173
+cd apps/my-app
+npm install
+npx proxy-app create
+npm run dev
 ```
 
 `init` 会创建起始项目和 manifest。已有平台应用时，将 `manifest.id` 设为其公开 slug（或稳定 `app_...` ID），
@@ -69,8 +72,11 @@ npx proxy-app dev apps/my-app --port 5173
 新项目默认包含 Web 与私有桌面宿主兼容目标、一个 `read_metadata` 能力示例，以及能力指南和 schema 示例。公开 CLI 只构建和发布 Web 应用。
 添加业务能力前请先阅读[应用开发指南](docs/APP_DEVELOPMENT.md)。
 
-应用清单无需填写 `apis`、`permissions`、`backend`、`pricing`。省略时默认开放全部当前公开 Gateway 接口和 KV，
-采用平台后端；申请开放前需在“我的应用”设置按调用抽成比例。已有应用仍可用显式列表缩小能力范围。
+应用清单可省略 `apis`、`permissions`、`backend` 和 `pricing`。Gateway 请求按 App Session、账户权益和路由策略授权，
+`permissions` 显式列表只限制宿主权限。申请开放前需在“我的应用”设置按调用抽成比例。
+
+前端可直接使用 SDK 调用模型、媒体和 KV。需要短业务编排或长任务时，在 manifest 中添加 `functions.request` 或
+`functions.task`，由 Gateway 交给 Runtime Host 执行。入口代码、两套构建路径和调试步骤见[服务端 Runtime](docs/APP_DEVELOPMENT.md#接入服务端-runtime)。
 
 已有平台应用安装好项目依赖、配置正确的公开 slug 后，在各自目录内运行 `npm run dev` 即可开发，不需要应用名称前缀或本地绑定。例如 Chat：
 
@@ -142,8 +148,9 @@ app/
 相关文档：
 
 - [应用开发指南](docs/APP_DEVELOPMENT.md)
+- [duckingmind 应用开发技能 · 将已有技能做成 App](.agents/skills/proxy-app-development/SKILL.md)
 - [应用市场指南](docs/APP_MARKET.md)
-- [无状态 JavaScript 服务端运行时架构](../docs/APP_CONTAINER_RUNTIME_DESIGN.md)
+- [无状态 JavaScript 服务端函数契约](proxy-app-sdk/README.md#无状态应用运行时契约)
 - [API 参考](docs/API_REFERENCE.md)
 - [参与贡献](CONTRIBUTING.md)
 - [安全策略](SECURITY.md)

@@ -1,6 +1,6 @@
 # @ducking-mind/proxy-app-sdk
 
-面向 Proxy App 平台应用的 TypeScript SDK，包含公开的应用 KV 用户存储能力。
+面向 duckingmind 应用的 TypeScript SDK，包含公开的应用 KV 用户存储能力。
 SDK 为 Portal 登录获取会话的已发布应用、本地开发、桌面应用和独立 HTTP 集成提供统一客户端。
 
 ## 安装
@@ -45,22 +45,23 @@ SDK 提供 `AppTaskFunction` 的类型契约。任务状态由 Gateway 任务面
 ```ts
 import type { AppTaskFunction } from '@ducking-mind/proxy-app-sdk'
 
-export const taskFunction: AppTaskFunction<{ source: string }, { imported: number }> = {
+const taskFunction: AppTaskFunction<{ source: string }, { imported: number }> = {
   async handle(task, context) {
     await context.reportProgress({ percent: 10, message: '正在处理' })
     await context.sleep(1000)
     return { imported: 1 }
   },
 }
+
+export default taskFunction
 ```
 
 `context.sleep(milliseconds)` 供长任务在服务端限速轮询时等待；单次最多 60 秒，任务取消或执行时限到达时会中断等待。
 
 CLI 负责开发授权、Vite/构建编排、校验、打包和发布；它不包含 JavaScript 执行引擎。开发时可用
 `createAppRuntimeDevPlugin()` 将同一 handler 挂到现有 Vite server 的 `/api/*` 路由中，不会额外启动
-Node 服务。任务函数在开发和生产都通过 Gateway 的 `/v1/app-runtime/tasks` 执行：`proxy-app dev`
-会把本地 runtime 源码登记为开发者私有草稿函数，Gateway 验证 App Session 后将任务交给私有
-Runtime Host；浏览器不能直接访问 `/internal/runtime/*`，也不会在 Vite 内存中执行任务。
+Node 服务。`proxy-app dev` 也会登记两种函数的 `runtime/` 模块，便于使用和生产一致的 Gateway 路径
+验证 QuickJS 执行。任务函数在开发和生产都由 Gateway 持久化并交给私有 Runtime Host。
 
 云端调用使用 `app.api.request()` 或 `app.api.stream()`，路径相对于 App Session 返回的 Gateway
 `/v1` 地址：
@@ -94,12 +95,11 @@ const events = app.api.stream('/app-runtime/request', {
 for await (const event of events) console.log(event.data)
 ```
 
-完整 HTTP 契约、身份边界、错误码、大小限制和 Runtime Host 内部接口见
-[`llm-gateway-go/docs/APP_RUNTIME_API.md`](../../llm-gateway-go/docs/APP_RUNTIME_API.md)。
+快速接入及任务生命周期见[应用开发指南](../docs/APP_DEVELOPMENT.md#接入服务端-runtime)。Gateway 路由和会话边界见[应用 API 参考](../docs/API_REFERENCE.md#应用函数)。
 
 Vite 配置从 `@ducking-mind/proxy-app-sdk/vite-runtime` 引入开发适配器；业务 handler 可以从 SDK
-根入口引入 `AppHandler` 类型，任务入口引入 `AppTaskFunction` 类型。生产构建可以把两个入口分别编译到
-`dist/runtime/handler.js` 和 `dist/runtime/task.js`，供 Runtime Host 按版本加载。
+根入口引入 `AppHandler`、`AppTaskFunction` 类型。请求入口导出 `handler`，任务入口默认导出包含 `handle` 的对象。
+在项目根目录 `runtime/` 生成开发用 JavaScript 模块，在 `dist/runtime/` 生成发布用模块。两处路径都按 manifest 中的 `entry` 对应。
 
 ## 创建客户端
 
@@ -238,13 +238,15 @@ App Session 的 `gateway_url`；宿主控制面方法会在发送前失败。Ele
 
 Gateway-only 是平台架构约束，不是 manifest 字段或 SDK 选项；应用无法通过配置切换到 Admin Runtime。
 
-应用无需配置数据面开关：
+网页端初始化时传入清单版本，以便会话缺失时也能打开登录弹窗。
 
 ```ts
-const app = createAppClient('com.example.my-app')
+import manifest from '../manifest.json'
+
+const app = createAppClient(manifest.id, { appVersion: manifest.version, localAppVersion: manifest.version })
 ```
 
-生产页面默认使用 `direct` 运行时：页面在 Portal 登录后，通过 HttpOnly 设备 Cookie 换取绑定当前应用及发布版本的 App Session，再交给当前标签页使用。本地开发仍使用 CLI 提供的 `local` SDK 模式和 Vite `/v1` 代理；用户通过 Portal 登录弹窗取得绑定草稿版本的 App Session。CLI 只缓存开发者授权并登记本地草稿，不接触运行用户会话；Vite 只代理 Gateway 数据请求。这里的 `local` 不选择函数执行位置。`functions.task` 在本地开发和发布环境都通过 Gateway 持久化并派发给 Runtime Host。
+从 Portal 打开的生产网页默认使用 `direct`，Portal 在打开页面前交接当前用户和版本的 App Session。应用内的交互登录走同源 Portal 弹窗，由 Portal 使用 HttpOnly 设备 Cookie 换票。本地开发仍使用 CLI 提供的 `local` SDK 模式和 Vite `/v1` 代理；用户通过 Portal 登录弹窗取得绑定草稿版本的 App Session。CLI 只缓存开发者授权并登记本地草稿，不接触运行用户会话；Vite 只代理 Gateway 数据请求。这里的 `local` 不选择函数执行位置。`functions.task` 在本地开发和发布环境都通过 Gateway 持久化并派发给 Runtime Host。
 
 对于独立集成，请提供通过平台会话流程获取的 App Session 以及刷新回调：
 
@@ -266,10 +268,7 @@ const app = createAppClient('com.example.my-app', { runtime: 'direct', appSessio
 `Authorization` 头中携带 bearer token。App Session 仅保存在当前标签页的会话存储中，不写入 URL
 或持久化浏览器存储。
 
-账户切换、退出或不可恢复的授权失效会停止当前客户端，并发送 `proxy-app:session-ended`
-窗口事件，`detail` 包含 `appId`、`accountScope`、`code`、`message`。应用应暂停旧账户的同步，
-保留草稿，再提示用户重新通过 Portal 登录。网页应用使用 `app.auth.login()` 打开 Portal 登录弹窗，不访问 `/auth/*`；Portal Cookie 不会交给应用，App Session 只保存在当前标签页。Portal 登出会撤销当前标签页的应用会话并清除其会话数据。桌面登录由 Electron 宿主处理，
-原 `loginMode` 字段保持兼容。
+应用应在退出、账号切换或确认授权失效时暂停旧账号的同步和轮询，保留其草稿，并忽略仍在返回的请求。`proxy-app:session-ended` 是 Pelican 在自己的会话恢复代码中派发的事件。其他应用应在自身的登录、退出和请求错误处理里更新状态。浏览器在用户点击时调用 `app.auth.login()`，桌面将同一调用交给 Electron 宿主。
 
 直接集成只使用 App Session 的 `gateway_url`；SDK 会把业务相对路径拼接到 Gateway `/v1`。
 应用代码不应配置或硬编码 Admin Runtime 或其他平台私有路径。
@@ -291,8 +290,7 @@ HTTP 请求使用 `expected_revision`，SDK 参数使用 `expectedRevision`；HT
 直接 HTTP 写入可附加 `Idempotency-Key` 请求头；SDK 的 `getEntries(keys)` 复用批量读取接口，
 对应 `GET /storage/items?keys=...&keys=...&include_metadata=true`。
 
-只有当平台明确报告 App Session 在执行前已过期时，SDK 才会通过应用提供的 `refreshAppSession`
-回调刷新并重试。其他认证错误会直接返回给调用方。`app.platform.createSession()` 使用 Portal 已签发的会话并在本地检查有效期与账户分区，不额外发送 Gateway 预检请求；真实数据请求会直接携带 App Session，由 Gateway 验证。需要主动查询服务端登录状态时，再调用 `app.auth.status()`。
+Gateway 明确报告 `APP_SESSION_EXPIRED` 且 `execution_started: false` 时，SDK 进入会话恢复流程。应用提供了 `refreshAppSession` 时可在此处取得新会话。如果并发请求已替换旧凭证，使用旧凭证收到 401 的请求也可用新凭证重试一次。`app.platform.createSession()` 使用 Portal 已签发的会话并在本地检查有效期与账户分区，不额外发送 Gateway 预检请求；真实数据请求会直接携带 App Session，由 Gateway 验证。需要主动查询服务端登录状态时，再调用 `app.auth.status()`。
 
 ## 本地开发
 
@@ -319,15 +317,14 @@ CLI 先完成开发者授权，按 `manifest.id` 的公开 slug 解析平台应�
 首次缺少开发授权时，从终端给出的链接完成授权；slug、开发权限或版本冲突会在启动前报错。
 如果缓存的开发账户无权访问应用，CLI 会自动清除开发授权并在下一次 `proxy-app dev <app-directory>` 启动时请求新的创建者授权。
 页面启动时使用 `app.platform.createSession()` 读取 Portal 已交接的 App Session；没有可用会话时由应用展示登录入口，不会在后台擅自打开弹窗。应用请求直接带会话访问 Gateway，Gateway 对每个真实请求执行认证与授权。
-返回的 `accountScope` 是平台、应用与账号共同确定的不透明缓存分区标识，不是凭证，也不需要
+`app.platform.createSession()` 返回 `account_scope`，`app.auth.status()` 返回 `accountScope`。两者表示平台、应用与账号共同确定的缓存分区标识，不是凭证，也不需要
 先读取用户资料才能获得。`accountScope` 在会话刷新、应用升级后保持稳定，适合为 IndexedDB、草稿和媒体缓存
 分区。账号标识变化时应停止旧操作、重新挂载工作区；不应把旧账号缓存自动同步给新账号。
 旧会话缺少该字段时，SDK/宿主会尝试补全平台会话信息或通过回调刷新一次 App Session，不主动打开登录窗口。
 刷新后仍缺失或格式无效，会抛出 `APP_ACCOUNT_SCOPE_UNAVAILABLE`；应用应保留工作区并提示检查平台/宿主版本，不能使用共享默认分区。
-恢复交互优先读取 `app.auth.recoveryMode`：网页应用通过 Portal 登录弹窗获取 App Session；桌面应用的登录由受信任的宿主处理。旧 `loginMode` 字段保持兼容。`app.platform.createSession()` 在网页运行时使用当前标签页已有的会话，必要时由应用提供的 `refreshAppSession` 回调在 Portal 换票；本地开发和生产浏览器使用同一 Portal 流程。Vite 只代理 Gateway `/v1`，不会开放平台认证或运行时转发。Portal 的 HttpOnly 设备 Cookie 不对应用代码开放；通常由 Portal 登录响应设置 Cookie，缺失时 Portal 会签发新 Cookie 后重试换取 App Session。
-有授权时恢复应用数据，无授权时显示重新打开/重试按钮。Canvas 通过普通业务请求恢复模型、作品与账户资料；会话过期或撤销时由 Gateway 响应触发重新登录。切换账号后应重新打开应用并重新加载该账号的作品和偏好。
+`app.auth.loginMode` 和 `app.auth.recoveryMode` 在 `direct` 下都返回 `host`。已发布应用仍支持在同源 Portal 页面由用户点击后调用 `app.auth.login()`，SDK 使用 `appVersion` 或已有会话中的版本申请会话。`local` 使用开发预览授权和 `localAppVersion`，`electron` 使用宿主登录。登录成功后按当前分区加载作品和偏好。详见[会话与错误](../docs/API_REFERENCE.md#会话与错误)。
 
-macOS 上 CLI 仅使用钥匙串保存开发者授权。Portal 管理 HttpOnly 设备 Cookie；App Session 由浏览器保存在当前标签页的 `sessionStorage`。`app.auth.logout()` 只清除当前标签页会话，不会退出 Portal。本地开发和已发布应用都通过 Portal 登录获取 App Session。其他系统或钥匙串不可用时，CLI 只在进程内保存开发者授权；`proxy-app dev <app-directory> --no-auth-cache` 可禁用该持久缓存。发布构建中不要启用本地开发选项。
+macOS 上 CLI 仅使用钥匙串保存开发者授权。Portal 管理 HttpOnly 设备 Cookie；App Session 由浏览器保存在当前标签页的 `sessionStorage`。`app.auth.logout()` 清除当前客户端会话和当前标识的标签页存储键，Portal 登录仍然有效。本地开发和已发布应用都通过 Portal 登录获取 App Session。其他系统或钥匙串不可用时，CLI 只在进程内保存开发者授权；`proxy-app dev <app-directory> --no-auth-cache` 可禁用该持久缓存。发布构建中不要启用本地开发选项。
 
 `auth.status()` 会对网络或代理配置错误抛出 `AppSdkError`（网络断开也可能是 fetch 错误）；
 不要把这些故障当成“未登录”。账号认证与模型、作品加载状态应独立处理，资源失败可以单独重试。

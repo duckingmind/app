@@ -5,9 +5,15 @@
 ## 创建客户端
 
 ```ts
-import { createAppClient, AppSdkError } from '@ducking-mind/proxy-app-sdk'
+import { createAppClient } from '@ducking-mind/proxy-app-sdk'
+import manifest from '../manifest.json'
 
-const app = createAppClient('app.example')
+const app = createAppClient(manifest.id, {
+  runtime: import.meta.env.DEV ? 'local' : undefined,
+  appVersion: manifest.version,
+  localAppVersion: manifest.version,
+  portalURL: import.meta.env.DEV ? import.meta.env.VITE_PROXY_PORTAL_URL : window.location.origin,
+})
 ```
 
 应用标识由平台创建应用时提供。应用包中只能保存公开配置，不能包含用户密码、模型服务密钥或发布凭证。
@@ -29,8 +35,21 @@ await app.storage.delete('draft')
 草稿、媒体缓存与当前工作区；标识变化时先停止旧请求，再加载新分区。不要把旧缓存自动导入新账号。
 已登录的旧会话缺少该字段时，SDK/宿主会先尝试补全会话信息或有界刷新一次。仍缺失时抛出
 `APP_ACCOUNT_SCOPE_UNAVAILABLE`，此时不能使用共享默认分区继续自动云同步；应提示检查平台/宿主。
-网页应用的 `app.auth.loginMode` 为 `host`：用户在平台入口完成登录并打开应用，应用只提供状态检查和重试，不发起浏览器登录请求。桌面应用的登录由受信任的 Electron 宿主处理，浏览器应用不会访问 `/auth/*`。
-该标识不是鉴权凭据；服务器签名密钥或平台公开地址变更可能产生新分区，云端数据不因此删除。
+服务器签名密钥或平台公开地址变更可能产生新分区，云端数据仍由平台保存。各入口如何登录、恢复和退出见[会话与错误](#会话与错误)。
+
+## 应用函数
+
+应用函数使用 Gateway 数据面的用户 App Session。
+
+```text
+POST /v1/app-runtime/request
+POST /v1/app-runtime/tasks
+GET  /v1/app-runtime/tasks/{id}
+POST /v1/app-runtime/tasks/{id}/cancel
+```
+
+`app_id`、`app_version` 和 `user_id` 由 Gateway 从 `ast_*` App Session 推导。SDK 的请求路径以
+`/app-runtime/` 开头，基址已经包含 `/v1`。函数输入输出、任务状态和幂等规则见[服务端 Runtime](APP_DEVELOPMENT.md#接入服务端-runtime)。
 
 ## 通用应用 KV 存储
 
@@ -135,7 +154,7 @@ Canvas 使用两个后端平面。平台源地址和模型数据网关不是同�
 
 | 能力 | 请求根地址（生产） | 鉴权 | 服务职责 |
 | --- | --- | --- | --- |
-| Portal、应用市场、安装、授权和创建 App Session | `https://www.duckingmind.com/api/...` | Portal 页面使用登录 Cookie；应用会话换票使用 HttpOnly 设备 Cookie | `codex-admin-api` 控制面 |
+| Portal、应用市场、安装、授权和创建 App Session | `https://www.duckingmind.com/api/...` | Portal 打开应用时使用当前平台登录态，网页登录弹窗换票使用 HttpOnly 设备 Cookie | `codex-admin-api` 控制面 |
 | 应用身份预检 | `https://api.example.com/v1/profile` | `Bearer ast_*` App Session | `llm-gateway` 数据面；应用不访问 `/auth/*` 或宿主控制面 |
 | 应用函数请求和任务 | Session 的 `gateway_url` 下的 `/v1/app-runtime/*` | `Bearer ast_...` App Session | `codex-llm-gateway` → 私有 Runtime Host |
 | 用户 KV Storage | Session 的 `gateway_url` 下的 `/v1/storage/*` | `Bearer ast_...` App Session 或用户 API Key | `codex-llm-gateway` |
@@ -150,20 +169,6 @@ Canvas 使用两个后端平面。平台源地址和模型数据网关不是同�
 
 - `/v1/storage/*` 是 Gateway 的 KV 接口。App Session 访问应用隔离空间；普通用户 API Key 访问独立的用户空间；两种命名空间不会串读；
 - `/v1/media/storage/usage` 是媒体文件空间用量，属于 Gateway 媒体数据面，使用 `client.api` 调用。
-
-应用函数使用同一个 Gateway 数据面凭证：
-
-```text
-POST /v1/app-runtime/request
-POST /v1/app-runtime/tasks
-GET  /v1/app-runtime/tasks/{id}
-POST /v1/app-runtime/tasks/{id}/cancel
-```
-
-`app_id`、`app_version` 和 `user_id` 由 Gateway 从 `ast_*` App Session 推导，应用请求不能
-自行提交或覆盖。一次性函数的输入输出、任务状态、幂等键和错误处理见
-[`应用运行时开发接口`](../../llm-gateway-go/docs/APP_RUNTIME_API.md)。旧的 Admin
-`/api/app-runtime/v1/*` 业务代理已下线。
 
 SDK 已按上述边界路由请求：`app.storage.*` 使用 `session.gateway_url` 下的 Gateway 路径，
 `app.api.request(...)` 和 `app.api.stream(...)` 也使用 `session.gateway_url`。应用同源时可以使用相对路径；
@@ -253,7 +258,7 @@ App Session 由平台应用授权流程提供，以 `ast_` 开头，默认有效
 应用页面与平台同源时可使用相对路径；如果应用静态资源来自独立域名，应使用平台提供的运行时地址，
 不要将资源域名当作 API 域名。
 
-本地使用 `proxy-app dev` 和 Vite 代理，代理会为相同路径附加有效会话，无需在前端写入令牌。
+本地使用 `proxy-app dev` 时，由 SDK 为业务请求附加当前用户的 App Session，Vite 将 `/v1` 请求转发给目标 Gateway。
 本地存储仍由所连接的平台持久保存；相同平台、应用和用户共用数据，测试建议使用单独的应用或键前缀。
 
 以下 curl 示例用于已取得 App Session 的独立 HTTP 客户端。`PLATFORM_ORIGIN` 表示平台源地址
@@ -562,26 +567,19 @@ SDK 会把每个事件解析为 `{ event?, data }`。服务端发送结束事件
 
 ## 会话与错误
 
-已发布应用通过 Portal 登录获取绑定应用及版本的短期 `ast_*` App Session：Portal 使用 HttpOnly 设备 Cookie 换票，再将 App Session 交给当前标签页。应用只把该会话附加到 Gateway `/v1/*` 请求中；设备 Cookie 不会暴露给应用代码，App Session 只保存在当前标签页 `sessionStorage`。`proxy-app dev` 的本地页面也通过 Portal 登录弹窗获取绑定草稿版本的会话，Vite 只代理 Gateway `/v1`。
+App 使用平台账号。Admin API 为当前用户签发绑定应用与版本的 `ast_*` App Session。Gateway 在每次业务请求时验证会话和路由权限。应用通过 SDK 访问模型、媒体、KV 和应用函数。平台登录态及 CLI 的开发者授权由各自入口管理。
 
-平台错误会抛出 `AppSdkError`，包含稳定的 `code`，以及可选的 HTTP `status`、`requestId` 和结构化 `details`：
+| 入口 | 如何登录和恢复 |
+| --- | --- |
+| 从 Portal 打开已发布应用（`direct`） | Portal 向控制面取得会话并在同源标签页交接。若缺失或过期，用户可以在应用内点击登录，SDK 打开同源 Portal 弹窗，Portal 使用 HttpOnly 设备 Cookie 为指定版本换票。初始化时传入 `appVersion`，独立资源域名的页面应提供 Portal 打开入口。 |
+| 本地预览（`local`） | `proxy-app dev` 在创建者授权下登记草稿。应用内的登录按钮打开配置的 Portal，使用预览授权与浏览器用户身份取得对应 `localAppVersion` 的会话。SDK 携带该会话经 Vite `/v1` 代理访问 Gateway。 |
+| 桌面（`electron`） | SDK 把状态查询、登录、退出和请求委托给受信任的宿主。界面读取 `app.auth.status()` 返回的状态，凭证由宿主持有。 |
 
-```ts
-import { AppSdkError } from '@ducking-mind/proxy-app-sdk'
+网页启动时可用 `await app.platform.createSession()` 读取当前标签页会话及 `account_scope`。已有完整有效会话时，首个业务请求直接到 Gateway。需要显式检查身份时，用 `await app.auth.status()` 读取 `{ authenticated, accountScope }`。浏览器可通过 `/profile` 校验，并复用同一凭证的校验结果。
 
-try {
-  await app.api.request('/models')
-} catch (error) {
-  if (error instanceof AppSdkError && error.code === 'APP_LOGIN_REQUIRED') {
-    // 显示登录按钮，在用户点击回调中打开 Portal 弹窗。
-    console.log('显示“登录平台”按钮')
-  }
-}
-```
+在登录按钮的点击回调中直接调用 `await app.auth.login()`，成功后重新读取状态并加载该账号的数据。SDK 的 `direct` 模式保留 `loginMode: 'host'` 和 `recoveryMode: 'host'` 两个兼容值，同源发布页仍支持交互登录。网页登录返回的 App Session 由 SDK 保存在当前标签页的 `sessionStorage`。`await app.auth.logout()` 清除当前客户端会话及当前标识对应的标签页存储键，Portal 登录继续有效。若交接记录含多个应用标识，刷新仍可能恢复会话，退出与换号需覆盖刷新验收。
 
-网页应用应在用户点击登录按钮时调用 `app.auth.login()`，随后用 `app.platform.createSession()` 重新校验会话。
-
-启动时使用 `app.platform.createSession()` 或 `app.auth.status()` 完成会话预检；网页应用通过 Portal 登录获取 App Session，再由 Gateway `GET /v1/profile` 校验。Portal Cookie 只在 Portal 域内使用；Vite 只代理 Gateway `/v1`。网络、代理配置或资源加载失败应提供重试，不要直接当成未登录。
+恢复时结合 `AppSdkError.code`、`authReason`、`status` 和 `requestId` 处理。缺少会话或会话过期时展示登录入口，用户取消时保留输入。权限不足、应用停用和网络故障应分别提示检查权限、应用状态或重试连接。对已发出的写操作，先按原幂等键或任务 ID 核对执行结果。[KV 错误与恢复](#通用应用-kv-存储)
 
 ## 本地开发
 

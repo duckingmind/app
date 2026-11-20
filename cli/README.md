@@ -1,6 +1,6 @@
 # @ducking-mind/proxy-app-cli
 
-`proxy-app` 是用于创建、开发、校验、打包和发布 Proxy 平台应用的命令行工具。
+`proxy-app` 是用于创建、开发、校验、打包和发布 duckingmind 应用的命令行工具。
 
 ## 安装
 
@@ -32,7 +32,7 @@ proxy-app publish --version 0.1.0  # 切换到指定已上传版本，也可回�
 每次调用 `pack` 都重新运行应用的 `npm run build`，随后校验、打包；构建失败会直接停止，不使用旧 `dist`。
 构建前会暂存旧 `dist`，要求本次真正生成新目录；失败时恢复旧产物。同一应用的构建同时只能运行一次。
 `publish` 遇到已经上传的同版本则沿用服务端产物推进发布，不重建、不覆盖该版本。发布修改后的源码请先递增版本号。
-上传成功不会自动切换线上版本。测试完成后执行 `publish`，才会将所选版本设为当前线上版本。
+上传保存候选版本。测试完成后用 `publish` 提交首次开放申请，或在应用已开放时将所选版本设为当前线上版本。
 `publish --version <version>` 可选择历史已发布版本回滚，也可发布已上传草稿；不修改本地 manifest，
 不要求本地版本号与目标一致，不构建或上传。目标尚未上传时直接报错，目标已是当前线上版本时不重复切换。
 
@@ -54,16 +54,10 @@ npm run dev
 
 ### 应用服务端运行时
 
-应用函数有一次性请求函数和任务函数两种契约，由 `@ducking-mind/proxy-app-sdk` 提供。CLI 只负责开发授权、
-构建、校验、打包和发布，不承载云端 JavaScript 执行引擎。应用在本地使用 SDK 的
-`createAppRuntimeDevPlugin()` 时，handler 会挂到现有 Vite server 的 `/api/*` 中，不会额外启动
-Node 服务；这是一次性请求函数的本地模式。任务函数始终通过 `/v1/app-runtime/tasks` 进入 Gateway；
-开发时 CLI 将本地 `runtime/*.js|*.mjs` 登记到应用当前草稿版本，Gateway 持久化任务并派发给 Runtime Host，
-和发布版本使用同一条任务链路。开发者只能预览自己的未发布函数；已上传或发布版本的函数源码不可被本地开发覆盖，修改时必须递增 `manifest.version`。
-
-运行时应用不得在 `manifest.json` 声明数据库。Runtime Host 是无状态 QuickJS 执行器，不连接数据库、
-不提供文件系统和 Secret 能力。函数需要平台数据时，通过 `context.platform.request()` 调用 Gateway
-公开接口；任务的状态、租约、进度、重试和结果由 Gateway 任务面持久化。
+CLI 启动 `dev` 时将项目根目录 `runtime/` 下的请求与任务函数模块登记到创建者的私有开发草稿，
+`pack` 从应用自己的构建结果 `dist/runtime/` 收包。修改函数后重启 `dev` 以更新本地草稿。修改已上传版本时先递增 `manifest.version`。
+两种函数都可通过 Gateway 验证实际 QuickJS 执行；Vite 的 `createAppRuntimeDevPlugin()` 还可将请求函数挂到本地 `/api/*` 快速调试。
+入口导出、构建示例、调用及排错见[服务端 Runtime](../docs/APP_DEVELOPMENT.md#接入服务端-runtime)。
 
 #### 本地容器后端（过渡联调）
 
@@ -84,7 +78,7 @@ manifest 可选择声明 Node 22 应用后端：
 
 入口必须位于 `server/`，并由应用监听 CLI 提供的 `HOST` 与 `PORT`。`proxy-app dev` 完成平台开发检查后，会在 Docker Engine 中以 Node 22 启动后端，并与前端 Vite 服务一起管理；容器以非 root 用户运行，根文件系统只读，源码和依赖描述只读挂载，依赖安装在临时文件系统中，且设置 CPU、内存和进程数限制。后端端口仅绑定到本机回环地址，前端访问同源 `/api/*` 会转发到该后端。开发环境要求 Docker Engine 已启动，依赖必须有 `package-lock.json` 或 Yarn Classic `yarn.lock`。`health_check`、`routes`、`resources.max_concurrency` 当前只做格式校验并写入包内；CPU 和内存会用于本地容器限额，CLI 尚未执行健康探测或本地路由限制。Docker 开发容器用于本地兼容联调，不代表云端多租户安全隔离，也不限制应用代码访问公网。
 
-`proxy-app pack` 会将构建后的前端和 `server/` 源码放入 ZIP。平台目前没有应用 handler 的构建、共享运行时和 Gateway 路由能力，因此 `upload` 与 `publish` 会拒绝此类 manifest；打包产物仅供本地检查和后续云端构建链路使用。后端暂时没有可信的用户身份上下文或 Server SDK，不能把浏览器提交的用户 ID、权限或身份头作为服务端授权依据。Node 容器是本地联调过渡方案，云端目标架构见[无状态 JavaScript 服务端运行时](../../docs/APP_CONTAINER_RUNTIME_DESIGN.md)。
+`proxy-app pack` 会将构建后的前端和 `server/` 源码放入 ZIP。`backend.type: "container"` 只支持本地检查与联调，`upload` 和 `publish` 会拒绝此类包。Docker 容器不注入可信的用户身份上下文。可发布的云端服务端逻辑通过 manifest 的 `functions` 接入独立的 [QuickJS Runtime](../docs/APP_DEVELOPMENT.md#接入服务端-runtime)。
 
 `init` 生成的项目统一使用根目录 `index.html` 入口，并包含一个可被主应用注册的
 `read_metadata` 示例、`src/agent-tools.mjs`、`agent/guide.md`、工作流和校验示例。能力和处理器在 `registerAgentTools`
@@ -92,8 +86,8 @@ manifest 可选择声明 Node 22 应用后端：
 也不支持单独导出的能力数组。新增能力的最短流程见
 [应用开发指南](../docs/APP_DEVELOPMENT.md)。
 
-新项目的 manifest 不需要 `apis`、`permissions`、`backend`、`pricing`。省略时默认使用平台 Gateway，
-开放全部当前公开接口和 KV；收费在“我的应用”中设置，提交开放申请前必须填写按调用抽成比例。已有应用可保留显式数组来缩小能力范围，显式空数组表示不使用。
+新项目的 manifest 可省略 `apis`、`permissions`、`backend` 和 `pricing`。`permissions` 的显式列表限制宿主权限，
+`apis` 用作兼容性元数据。Gateway 根据会话、账户权益和路由策略授权。收费在“我的应用”中设置，提交开放申请前必须填写按调用抽成比例。
 已发布应用由 Portal 以同源顶层文档启动。浏览器在 Portal 登录后，使用 HttpOnly 设备 Cookie 换取绑定应用版本的 `ast_*` App Session，并只保存在当前标签页；资料、KV 和 Gateway 请求通过该会话访问 Gateway。SDK 的 `local` 模式通过 Portal 登录弹窗获取同样的 App Session，Vite 只代理 Gateway `/v1`；任务函数仍由 Gateway 持久化并派发给 Runtime Host，不在 Vite 中执行。
 入口统一为应用根目录的 `index.html`。旧应用即使仍带有 `runtime` 或 `desktop` 字段也会继续兼容读取；这些字段不参与运行方式选择，历史 iframe 运行方式仍不再支持。
 

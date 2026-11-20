@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
 import { spawn } from 'node:child_process'
-import { lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
-import { dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { createServer as createTCPServer } from 'node:net'
 import { zipSync } from 'fflate'
 import { createLocalDevelopmentRelay } from './local-dev-relay.mjs'
@@ -14,7 +14,6 @@ import { resolveAgentContract } from './agent-contract.mjs'
 import { DEFAULT_PLATFORM_GATEWAY_URL, platformAPIBaseURL, platformPortalURL } from './platform-settings.mjs'
 import { createBackendContainerSpec, dockerClientEnvironment, verifyDockerEngine } from './backend-container.mjs'
 
-const MAX_BUNDLE_BYTES = 50 * 1024 * 1024
 const APP_BACKEND_TYPES = new Set(['platform', 'container'])
 const APP_CONTAINER_RUNTIME = 'node22'
 const APP_BACKEND_DEV_PATH = '/api'
@@ -920,7 +919,6 @@ async function packApp(appDir, output, { allowSource = false, allowSourceMaps = 
     assertSafeArtifactFile(filePath, data, { allowSourceMaps })
   }
   const bundle = zipSync(files, { level: 9 })
-  if (bundle.length > MAX_BUNDLE_BYTES) throw new Error(`bundle is larger than ${MAX_BUNDLE_BYTES} bytes`)
   await mkdir(dirname(outputPath), { recursive: true })
   await writeFile(outputPath, bundle)
   console.log(JSON.stringify({ output: outputPath, id: info.manifest.id, version: info.manifest.version, size: bundle.length, sha256: createHash('sha256').update(bundle).digest('hex') }, null, 2))
@@ -956,14 +954,13 @@ async function replaceGeneratedIdentifier(root, previous, next) {
 
 async function writeProject(root, app) {
   const cliPackage = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'))
-  await mkdir(join(root, 'src'), { recursive: true })
+  await cp(new URL('./templates/app/', import.meta.url), root, { recursive: true })
   await mkdir(join(root, 'agent'), { recursive: true })
   const namespace = defaultAgentNamespace(app.slug)
   const manifest = {
     schema: 'proxy.app/v1', id: app.slug, version: '0.1.0', name: app.name, description: app.description || '',
   }
   await writeFile(join(root, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
-  await writeFile(join(root, 'index.html'), '<!doctype html>\n<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Proxy App</title></head><body><main id="app"></main><script type="module" src="/src/main.ts"></script></body></html>\n')
   await writeFile(join(root, 'src', 'agent-tools.mjs'), [
     '// This module is shared by the application and the package builder.',
     '// Keep metadata JSON-serializable and keep each handler beside its registry entry.',
@@ -987,11 +984,7 @@ async function writeProject(root, app) {
     "  return typeof unregister === 'function' ? [unregister] : []",
     '}',
   ].join('\n') + '\n')
-  await writeFile(join(root, 'src', 'agent-tools.d.mts'), `import type { AgentCapabilityDeclaration, AgentContractMetadata } from '@ducking-mind/proxy-app-sdk'\nexport const agentMetadata: AgentContractMetadata\nexport function registerAgentTools(\n  registry: { register(declaration: AgentCapabilityDeclaration, handler?: ((input: unknown, context: unknown) => unknown) | undefined): (() => void) | undefined },\n  app?: { id: string; version: string; name: string },\n): Array<() => void>\n`)
-  await writeFile(join(root, 'src', 'main.ts'), `import { agent, createAppClient } from '@ducking-mind/proxy-app-sdk'\nimport manifest from '../manifest.json'\nimport { registerAgentTools } from './agent-tools.mjs'\n\nconst client = createAppClient(manifest.id, {\n  runtime: import.meta.env.DEV ? 'local' : undefined,\n  localDevelopment: import.meta.env.DEV,\n  localAppVersion: manifest.version,\n  appVersion: manifest.version,\n  portalURL: import.meta.env.DEV ? (import.meta.env.VITE_PROXY_PORTAL_URL || 'https://www.duckingmind.com') : window.location.origin,\n})\nconst root = document.querySelector<HTMLElement>('#app')\nif (root) root.textContent = manifest.name\n\nconst disposers = registerAgentTools({\n  register(declaration, handler) {\n    if (typeof handler !== 'function') throw new Error('Agent handler is missing: ' + declaration.name)\n    return agent.register(declaration, handler)\n  },\n}, manifest)\nconst unregister = () => disposers.splice(0).reverse().forEach(dispose => dispose())\nif (import.meta.hot) import.meta.hot.dispose(unregister)\nagent.setStatus({ state: 'ready' }, { scope: 'app', priority: 1 })\nvoid agent.ready()\n`)
-  await writeFile(join(root, 'vite.config.ts'), "import { defineConfig } from 'vite'\nimport { createPlatformDevProxy, createPlatformDevSessionPlugin } from '@ducking-mind/proxy-app-sdk/vite'\n\nexport default defineConfig({\n  base: './',\n  plugins: [createPlatformDevSessionPlugin()],\n  server: {\n    host: '127.0.0.1',\n    proxy: createPlatformDevProxy(),\n  },\n})\n")
-  await writeFile(join(root, 'tsconfig.json'), JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', resolveJsonModule: true, strict: true, skipLibCheck: true, lib: ['ES2022', 'DOM', 'DOM.Iterable'], types: ['vite/client', 'node'], noEmit: true }, include: ['src', 'vite.config.ts'] }, null, 2) + '\n')
-  await writeFile(join(root, 'package.json'), JSON.stringify({ name: app.slug.replaceAll('.', '-'), private: true, type: 'module', scripts: { dev: 'proxy-app dev', 'dev:server': 'vite', typecheck: 'tsc --noEmit', build: 'npm run typecheck && vite build' }, dependencies: { '@ducking-mind/proxy-app-sdk': '^0.2.0' }, devDependencies: { [cliPackage.name]: `^${cliPackage.version}`, '@types/node': '^22.18.0', typescript: '^5.2.2', vite: '^8.2.2' }, engines: { node: '>=22.18' } }, null, 2) + '\n')
+  await writeFile(join(root, 'package.json'), JSON.stringify({ name: app.slug.replaceAll('.', '-'), private: true, type: 'module', scripts: { dev: 'proxy-app dev', 'dev:server': 'vite', typecheck: 'tsc --noEmit', build: 'npm run typecheck && vite build' }, dependencies: { '@ducking-mind/proxy-app-sdk': '^0.2.0' }, devDependencies: { [cliPackage.name]: `^${cliPackage.version}`, '@types/node': '^22.18.0', typescript: '^5.3.3', vite: '^8.2.2' }, engines: { node: '>=22.18' } }, null, 2) + '\n')
   await writeFile(join(root, 'agent', 'guide.md'), `# ${app.name} 能力说明\n\n这是由 “proxy-app init” 生成的能力指南。外部 Codex 通过主应用 MCP 调用能力，应用本身不实现 Agent。\n\n当前提供 “proxy_${namespace}_read_metadata”，用于确认应用 ID、版本和名称。能力契约与处理器在 “src/agent-tools.mjs” 的同一条 registry.register 调用中实现；构建执行注册函数并收集发布目录，无需在 manifest 中重复声明能力。\n`)
   await writeFile(join(root, 'agent', 'workflow.md'), `# 调用流程\n\n1. 先读取应用状态和本指南。\n2. 调用 “proxy_${namespace}_read_metadata” 确认当前版本。\n3. 新增写能力时，先读取业务 revision，并为每次新操作生成唯一 “idempotency_key”。\n4. Web 和私有桌面宿主共用同一套 manifest；仅在能力确实支持时缩小 “targets”。桌面宿主源码和构建流程不属于公开 CLI。\n`)
   await writeFile(join(root, 'agent', 'examples.json'), JSON.stringify([{ capability: 'read_metadata', input: {}, output: { appId: app.slug, version: '0.1.0', name: app.name } }], null, 2) + '\n')
@@ -1019,7 +1012,7 @@ async function initApp(appDir, args) {
   if (await exists(root) && (await exists(join(root, 'manifest.json')) || await exists(join(root, 'package.json')))) {
     throw new Error(`directory already contains an app: ${root}`)
   }
-  const name = option(args, '--name', root.split(sep).pop() || 'Proxy App')
+  const name = option(args, '--name', basename(root) || 'duckingmind 应用')
   const app = { id: '', slug: `app.proxy.local.${randomUUID().replaceAll('-', '').slice(0, 16)}`, name, description: '' }
   await writeProject(root, app)
   console.log(JSON.stringify({ created: root, identifier: app.slug, next: [`cd ${root}`, 'npm install', 'npx proxy-app create', 'npm run dev', 'npx proxy-app pack'] }, null, 2))
@@ -1030,7 +1023,7 @@ async function createApp(appDir, args) {
   if (await exists(join(root, '.proxy-app.json'))) throw new Error('app is already linked; run proxy-app status to inspect it')
   const { sourceManifest: manifest } = await readManifest(root)
   const localIdentifier = manifest.id
-  const name = option(args, '--name', manifest.name || root.split(sep).pop() || 'Proxy App')
+  const name = option(args, '--name', manifest.name)
   const category = option(args, '--category', 'other')
   if (!ALLOWED_CATEGORIES.has(category)) throw new Error(`unsupported app category: ${category}`)
   const app = await apiJSON(APP_WORKSPACE_PATH, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, description: option(args, '--description', manifest.description || ''), category }) })
@@ -1249,6 +1242,6 @@ try {
     else if (command === 'publish') await publishApp(appDir, output, option(options, '--version'))
   }
 } catch (error) {
-  console.error(`proxy app: ${error instanceof Error ? error.message : String(error)}`)
+  console.error(`proxy-app: ${error instanceof Error ? error.message : String(error)}`)
   process.exitCode = 1
 }

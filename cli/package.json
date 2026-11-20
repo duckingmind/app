@@ -1,7 +1,7 @@
 {
   "name": "@ducking-mind/proxy-app-cli",
-  "version": "0.2.0",
-  "description": "CLI for creating, building and publishing Proxy platform apps",
+  "version": "0.2.1",
+  "description": "CLI for creating, building and publishing duckingmind apps",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/duckingmind/app.git",
@@ -25,6 +25,7 @@
   },
   "files": [
     "proxy-app.mjs",
+    "templates/app/",
     "backend-container.mjs",
     "platform-settings.mjs",
     "local-dev-relay.mjs",

@@ -114,6 +114,32 @@ test('upload resolves an existing app from manifest.id without a local link file
   assert.equal(bundleContents(uploaded.bundle).manifest.id, fixture.remoteApp.slug)
 })
 
+test('starter renders the manifest name in development and in the built HTML', async t => {
+  const temp = await mkdtemp(join(tmpdir(), 'duckingmind-starter-'))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+  const app = join(temp, '画布')
+  await exec(process.execPath, [cli.pathname, 'init', app])
+  await symlink(new URL('../node_modules/', import.meta.url), join(app, 'node_modules'), 'junction')
+
+  const { createServer, build } = await import('vite')
+  const config = { root: app, logLevel: 'silent' }
+  const server = await createServer({ ...config, server: { middlewareMode: true, hmr: false } })
+  try {
+    const html = await readFile(join(app, 'index.html'), 'utf8')
+    assert.match(await server.transformIndexHtml('/', html), /<title>画布<\/title>/)
+  } finally {
+    await server.close()
+  }
+
+  const manifestPath = join(app, 'manifest.json')
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+  manifest.name = '商品 & 设计 <预览>'
+  await writeFile(manifestPath, JSON.stringify(manifest))
+  await build(config)
+  const built = await readFile(join(app, 'dist', 'index.html'), 'utf8')
+  assert.ok(built.includes('<title>商品 &amp; 设计 &lt;预览&gt;</title>'))
+})
+
 test('init generates an automatic local identifier and validates', async () => {
   const temp = await mkdtemp(join(tmpdir(), 'proxy-app-cli-'))
   const app = join(temp, 'demo')

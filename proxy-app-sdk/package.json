@@ -1,7 +1,7 @@
 {
   "name": "@ducking-mind/proxy-app-sdk",
   "version": "0.2.0",
-  "description": "TypeScript SDK for Proxy apps using server, direct, local and Electron runtimes",
+  "description": "TypeScript SDK for duckingmind apps using server, direct, local and Electron runtimes",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/duckingmind/app.git",
