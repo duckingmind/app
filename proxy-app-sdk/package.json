@@ -57,7 +57,7 @@
     "examples/model3d/viewer.js"
   ],
   "devDependencies": {
-    "typescript": "^5.2.2"
+    "typescript": "^7.0.2"
   },
   "license": "MIT"
 }
