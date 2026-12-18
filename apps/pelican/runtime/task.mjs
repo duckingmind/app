@@ -1,5 +1,6 @@
 const PROMPT = '创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试'
 const GALLERY_PREFIX = 'pelican/results/'
+const RECENT_PREFIX = 'pelican/recent/'
 const MAX_RAW_STORAGE = 105_000
 const MAX_HTML_STORAGE = 125_000
 
@@ -93,6 +94,23 @@ async function saveGalleryItem(context, task, key, item) {
   return item
 }
 
+// A compact, ordered pointer keeps the original task key as the source of
+// truth. Older clients can still read the result if indexing is unavailable.
+async function indexGalleryItem(context, task, item) {
+  const timestamp = Date.parse(item.generatedAt)
+  if (!Number.isFinite(timestamp) || timestamp < 0 || timestamp > 9_999_999_999_999) return
+  const reverseTime = String(9_999_999_999_999 - timestamp).padStart(13, '0')
+  const key = `${RECENT_PREFIX}${reverseTime}/${task.id}`
+  try {
+    const response = await context.platform.request(`/storage/shared/items?key=${encodeURIComponent(key)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', 'idempotency-key': `gallery-index:${task.id}` },
+      body: JSON.stringify({ value: { id: task.id, generatedAt: item.generatedAt }, expected_revision: 0 }),
+    })
+    await gatewayJson(response, '保存画廊索引')
+  } catch { /* A replay can repair this pointer without a second model call. */ }
+}
+
 export default {
   async handle(task, context) {
     const payload = record(task.payload) || {}
@@ -103,6 +121,7 @@ export default {
 
     const existing = await readGalleryItem(context, galleryKey)
     if (existing) {
+      await indexGalleryItem(context, task, existing)
       await context.reportProgress({ percent: 100, message: '结果已保存到共享画廊。' })
       return { saved: true, item_id: task.id, model: existing.modelId || existing.model, request_id: existing.requestId || task.id }
     }
@@ -165,6 +184,7 @@ export default {
       saved = await readGalleryItem(context, galleryKey).catch(() => null)
       if (!saved) throw error
     }
+    await indexGalleryItem(context, task, saved)
     await context.reportProgress({ percent: 100, message: '结果已保存到共享画廊。' })
     return {
       saved: true,

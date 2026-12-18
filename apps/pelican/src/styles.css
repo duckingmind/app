@@ -161,3 +161,29 @@ footer { color: #91a09a; font-size: 11px; display: flex; align-items: center; ga
   .toast { top: 12px; right: 12px; width: calc(100vw - 24px); }
   .toast .login-button { margin-left: 0; }
 }
+
+.intro p { margin: 0; line-height: 1.65; }
+.generate-button { justify-content: center; white-space: nowrap; }
+.gallery-controls, .gallery-pagination { display: flex; align-items: center; gap: 12px; }
+.gallery-controls button, .gallery-pagination button {
+  display: inline-flex; min-height: 40px; align-items: center; justify-content: center; gap: 6px;
+  padding: 0 12px; border: 1px solid var(--line); border-radius: 9px; background: #fff;
+  color: #355a50; font-size: 12px; white-space: nowrap;
+}
+.gallery-controls button:enabled:hover, .gallery-pagination button:enabled:hover { background: #edf7f1; }
+.gallery-pagination { margin-top: 20px; justify-content: center; color: #526962; font-size: 12px; }
+.gallery-count, .gallery-meta span, .gallery-meta time, .gallery-actions > span { color: #60766d; }
+.task-preview-unconfirmed::before, .task-preview-unconfirmed::after { animation: none; }
+.task-preview-unconfirmed .task-preview-status { bottom: 40px; color: #755820; }
+@media (max-width: 700px) {
+  .control-row { grid-template-columns: minmax(0,1fr); }
+  .app-select-trigger, .generate-button, .gallery-controls button, .gallery-pagination button { min-height: 44px; }
+  .gallery-controls { gap: 7px; }
+  .gallery-heading { gap: 8px; }
+  .gallery-empty { padding: 15px; text-align: center; }
+  .intro p { font-size: 13px; }
+  .runtime-mode { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}

@@ -1,3 +1,4 @@
+export * from './standard-models.js'
 import { AppSdkError } from './types.js'
 import { agent } from './agent.js'
 import type { AppRuntimeRequestInit, AppRuntimeStreamEvent } from './types.js'
@@ -72,12 +73,18 @@ const APP_API_ROUTES: Array<{ method: string; pattern: RegExp }> = [
   { method: 'POST', pattern: /^\/messages\/count_tokens$/ },
   { method: 'POST', pattern: /^\/images\/generations$/ },
   { method: 'POST', pattern: /^\/images\/edits$/ },
+  { method: 'POST', pattern: /^\/images\/transforms$/ },
   { method: 'GET', pattern: new RegExp(`^\/images\/by-idempotency-key\/${APP_TASK_ID_PATTERN}$`) },
   { method: 'GET', pattern: new RegExp(`^\\/images\\/tasks\\/${APP_TASK_ID_PATTERN}$`) },
   { method: 'POST', pattern: /^\/videos$/ },
   { method: 'GET', pattern: new RegExp(`^/videos/by-idempotency-key/${APP_TASK_ID_PATTERN}$`) },
   { method: 'GET', pattern: new RegExp(`^\\/videos\\/${APP_TASK_ID_PATTERN}$`) },
   { method: 'DELETE', pattern: new RegExp(`^\\/videos\\/${APP_TASK_ID_PATTERN}$`) },
+  { method: 'GET', pattern: /^\/models3d\/models$/ },
+  { method: 'POST', pattern: /^\/models3d\/generations$/ },
+  { method: 'GET', pattern: new RegExp(`^/models3d/by-idempotency-key/${APP_TASK_ID_PATTERN}$`) },
+  { method: 'GET', pattern: new RegExp(`^/models3d/tasks/${APP_TASK_ID_PATTERN}$`) },
+  { method: 'DELETE', pattern: new RegExp(`^/models3d/tasks/${APP_TASK_ID_PATTERN}$`) },
   { method: 'POST', pattern: /^\/music\/generations$/ },
   { method: 'GET', pattern: new RegExp(`^/music/by-idempotency-key/${APP_TASK_ID_PATTERN}$`) },
   { method: 'GET', pattern: new RegExp(`^\\/music\\/tasks\\/${APP_TASK_ID_PATTERN}$`) },
@@ -783,6 +790,7 @@ export function createAppClient(appId: string, options: AppClientOptions = {}) {
 
   const assertAppMethod = (method: string, allowHostCapability = false) => {
     if (isStorageMethod(method)
+      || (electronRuntime && method === 'user.profile.read')
       || (localDevelopment && LOCAL_HTTP_METHODS.has(method))
       || (directRuntime && DIRECT_HTTP_METHODS.has(method))
       || (allowHostCapability && hasHostCapability(method))) return

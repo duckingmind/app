@@ -14,8 +14,10 @@ function run(label, args, command = npm) {
   if (result.status !== 0) process.exit(result.status || 1)
 }
 
-run('CLI and SDK tests', ['--prefix', 'cli', 'test'])
+run('CLI tests', ['--prefix', 'cli', 'test'])
+run('SDK tests', ['--prefix', 'proxy-app-sdk', 'test'])
 if (process.env.PROXY_INTERNAL_DESKTOP === '1') {
+  run('Internal desktop renderer smoke', ['desktop/tests/smoke-settings.mjs'], process.execPath)
   run('Internal desktop tests', ['--prefix', 'desktop', 'test'])
 }
 for (const workspace of workspaces.filter(path => path.startsWith('apps/'))) {

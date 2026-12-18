@@ -18,6 +18,106 @@ const app = createAppClient(manifest.id, {
 
 应用标识由平台创建应用时提供。应用包中只能保存公开配置，不能包含用户密码、模型服务密钥或发布凭证。
 
+## 标准模型运行时调用
+
+标准模型把应用需要的能力和实际执行版本分开。应用无需在 manifest 里逐个声明模型或工作流。请使用支持标准估价的 Gateway 和含 `createStandardModels` 的 SDK。0.2.3 本地候选版可从配套源码构建，0.2.0 缺少这个方法、图片变换和 3D 路由。
+
+[标准模型接入指南](../proxy-app-sdk/STANDARD_MODELS.md)提供完整的 TypeScript 示例、选路规则、报价解读、确认与查单流程。[九组 JSON](../proxy-app-sdk/examples/standard-estimates.json)中，`layers` 和 `videoUpscale` 需先替换 `probe_id`。每次把一个示例发送给 `POST /v1/estimates`，只估价，不创建任务。SDK 路径省略 `/v1`。
+
+| 标准模型与操作 | SDK 输入 | 对应创建接口 |
+| --- | --- | --- |
+| `image@1 / generation` | 提示词，无素材 | `POST /v1/images/generations` |
+| `image@1 / edit` | 提示词和 `reference_image`。仅 GPU 接收 1 张资产，兼容模式 1–16 张合计最多 10 MiB | `POST /v1/images/edits` |
+| `image@1 / cutout` | 1 张 `source_image`，可选 `return_mask`，无提示词 | `POST /v1/images/transforms` |
+| `image@1 / upscale` | 1 张 `source_image`，固定 4 倍，无提示词 | `POST /v1/images/transforms` |
+| `image@1 / layer_decompose` | 1 张 `source_image`，`layer_count` 为 2–4，默认 3。输出同尺寸有序 PNG | `POST /v1/images/transforms` |
+| `video@1 / generation` | 提示词，可选首帧、首尾帧或普通图像、音频、视频参考。帧与普通参考不能混用 | `POST /v1/videos` |
+| `video@1 / upscale` | 1 条 `source_video`，`scale` 取 2、3、4，默认 2。输出 MP4 | `POST /v1/videos` |
+| `audio@1 / music` | 歌曲 `song` 需要歌词，纯音乐 `instrumental` 需要提示词且不填歌词。输出 MP3 | `POST /v1/music/generations` |
+| `model3d@1 / generation` | 1 张 `reference_image`，无提示词 | `POST /v1/models3d/generations` |
+
+文本和音色设计走具名接口。`audio@1` 只接受 `music`。`text@1` 尚未开放标准估价。
+
+### 只使用 GPU
+
+通过 `createStandardModels(app.api, { execution: 'gpu_only' })` 统一启用，也可逐次填写 `execution`。仅允许通过审核、授权和实时检查的个人、合作方或平台 GPU。缺少合格节点时停止，不转第三方推理。3D、图片分层、音乐和视频超分只允许 GPU。原有其他操作省略限制时可能使用 API。服务端 `media.gpu_only_app_ids` 可按应用 ID 或 `"*"` 强制执行。
+
+- 使用绑定用户的 App Session。单图编辑、图片变换和视频超分先用 `GET /v1/media/assets/{id}?probe=source_image` 或 `?probe=source_video` 检查本应用自己的图片或 MP4，最大 20 MiB。把返回的 `probe_id` 放入 `input_profile.source_image` 或 `input_profile.source_video` 对象，5 分钟内估价。
+- 严格文生图与单图编辑都映射到 `flux2-klein-4b`，按操作选择独立发布。提示词 1–512 个 Unicode 码点，固定输出一张 1024 × 1024 RGB PNG。编辑预检使用 `source_image`，估价计数使用 `reference_image`，提交用 `input_references` 中的一张 `asset_id`，角色为 `reference_image`。支持静态 PNG、JPEG、WebP，最多 16,777,216 像素。接单方可读取去除元数据的副本。见[严格图片示例](../proxy-app-sdk/examples/standard-gpu-images.json)和[提交指南](../proxy-app-sdk/STANDARD_MODELS.md)。
+- 音乐的 `input_profile` 必须提供 `prompt_length_bucket` 和 `lyrics_length_bucket`，按 Unicode 字符数计算，空为 0，非空从 256 起向上取最近的 2 的幂。提示词和歌词最多分别为 2000、3500 个字符，原文在提交时发送。
+- 只接受含 `binding.execution = gpu_only`、`proof` 和有效 `expires_at` 的确认。创建 JSON 带 `execution: "gpu_only"`、`standard_binding: binding.proof` 及确认的具名参数。报价有效期 5 分钟，确认金额是本单上限，已有更低限额继续生效。收到 `409 requote_required` 时重新准备并确认。SDK 自动完成字段转换。
+
+### 估价和确认
+
+1. `prepare` 从实际输入计算 `reference_counts`。按操作附带规格、计数、素材预检凭证或文本长度区间，省略提示词、歌词、资产 ID、原件和 URL。手写 HTTP 时，标准请求的 `standard_model`、`operation`、`output`、`reference_counts`、`selection` 与具名请求的 `model`、`variant`、`model_type`、`parameters` 分开使用。
+2. 省略 `selection` 使用 `auto`，默认模型优先，同等优先级保留目录顺序。`curated` 按顺序提供 1–8 个目标，`pinned` 只提供一个。目标包含 `model`，可加 `workflow_id` 或 `variant`，二者互斥。网关只对首个匹配目标估价，报价失败不会转向下一个。目录可见不代表当前账号有执行权限，仍需检查工作流授权、版本和供给。
+3. 即使 HTTP 状态为 200，也要检查 `known`、`amount`、`currency` 和 `binding`。`known: false` 表示无法报价，SDK 会抛错并停止。向用户展示预计费用和素材处理范围，确认后持久保存幂等键，再提交一次。严格报价限制扣费上限，实际价格与供给可能变化。
+4. 直接调用 HTTP 时，将 `binding.parameters` 展开到请求体，补上 `binding.model`、`binding.variant` 和实际输入。提交结果不明时用原键 `recover`，取得任务 ID 后用 `read` 查询。不要换键重发。
+
+以下示例只准备下一步。已完成图片的持久资产 ID 可以作为视频首帧。每一步都要单独估价和确认。
+
+```ts
+import { createStandardModels, type StandardTask } from '@ducking-mind/proxy-app-sdk'
+
+const calls = createStandardModels(app.api)
+async function prepareVideo(done: StandardTask) {
+  if (done.standard_model !== 'image@1' || done.status !== 'completed' || !done.assets.length) return
+  return calls.prepare({
+    standard_model: 'video@1',
+    prompt: '镜头缓慢推进',
+    references: [{ role: 'first_frame', asset_id: done.assets[0].asset_id }],
+    output: { duration_s: 5, aspect_ratio: '9:16', format: 'mp4' },
+  })
+}
+```
+
+### 图片变换
+
+使用 `POST /v1/images/transforms` 提交一张原图。以下是具名抠图的请求体。超分使用 `model: "image-upscale"` 和 `scale: 4`。分层使用 `model: "image-layer-decompose"` 和 `layer_count`（2–4，默认 3）。切换操作时移除不适用的字段。不要传 `operation`、`prompt` 或 `provider`。
+
+```json
+{
+  "model": "image-cutout",
+  "input_references": [{ "type": "asset_id", "asset_id": "image-1" }],
+  "mode": "auto",
+  "return_mask": true
+}
+```
+
+`asset_id` 需要当前用户的 App Session。也可按具名接口传 `{ "type": "image_url", "image_url": { "url": "https://example.com/source.png" } }`。返回异步图片任务后，按 `GET /v1/images/tasks/{id}` 查询。响应丢失时通过 `GET /v1/images/by-idempotency-key/{key}` 查原单。
+
+### 单图生成 3D 网格
+
+`model3d@1` 仅接受一张当前用户在当前应用内的图片资产。支持静态 PNG、JPEG 或 WebP，最大 20 MiB 和 16,777,216 像素。输入不接受 URL、多视图和提示词。输出是一个无贴图、最长边归一化为 1 的静态 GLB 2.0 网格。遮挡区域由模型推断，结果不提供实物尺寸。
+
+仅平台批准的原生工作流可以执行 3D 任务。获授权并通过验收的个人、合作方和平台 GPU 都可参与。没有合格节点时不转第三方推理服务。图片和视频可能使用 API 供给，请按具体实现说明处理范围。
+
+估价只提交规格和数量。上传的原图保留在当前应用的素材库中。任务确认后，平台会纠正方向并重编码成最长边不超过 1536 像素的私有 PNG，移除元数据。接单的 GPU 节点能看到画面，有效下载链接最多保留 5 分钟，且受当前租约限制。任务成功或取消后，维护任务会清理副本。失败任务默认保留副本 24 小时供重试。
+
+目录和估价接受 API Key 或 App Session。**创建、查询、按键恢复、取消 3D 任务都需要绑定当前用户的 App Session。** 创建请求还必须带 `Idempotency-Key`。旧版应用如显式声明 `apis`，兼容标识为 `model.models3d`。
+
+| HTTP 路径 | 用途 |
+| --- | --- |
+| `GET /v1/models3d/models` | 读取目录和输入输出约束 |
+| `POST /v1/estimates` | 只发数量与规格，获取报价和执行版本 |
+| `POST /v1/models3d/generations` | 确认后提交当前应用的图片资产 ID |
+| `GET /v1/models3d/tasks/{id}` | 查询进度，完成后读取 `assets[0].asset_id` |
+| `GET /v1/models3d/by-idempotency-key/{key}` | 使用原键恢复丢失的提交回执 |
+| `DELETE /v1/models3d/tasks/{id}` | 排队且 `can_cancel` 为 true 时请求取消，若状态已改变则重新查单 |
+| `GET /v1/media/assets/{id}` | 取得新的短期下载地址 |
+
+仅在 `status=queued` 且 `can_cancel=true` 时显示取消按钮。接单后若收到 `media_task_not_cancellable`，重新查询原任务。提交响应丢失时按原幂等键恢复，不要直接重发。取消成功不收取生成费用。等待对账或入库期间不要将中间状态显示为已交付。
+
+完成后检查 `assets[0]`。其 `role` 为 `mesh`，`content_type` 为 `model/gltf-binary`，`metadata` 包含 `vertices`、`triangles`、`closed_surface=true` 和 `mesh_components`。封闭性按网格边的配对与方向检查，不能据此判断可直接打印。请保存资产 ID。SDK 下载时刷新链接并校验大小、SHA-256 和 GLB 2.0 文件头。
+
+[可嵌入示例](../proxy-app-sdk/examples/model3d/studio.js)包含上传、费用确认、恢复、取消、预览和下载。在已登录应用中调用以下代码。离开页面或切换账号时执行 `dispose()`。自行实现时参考[确认和恢复示例](../proxy-app-sdk/STANDARD_MODELS.md#第二步确认后只提交一次)，完成后用 `calls.downloadMesh(task)` 获取经过大小与 SHA-256 校验的二进制数据。
+
+```ts
+import { mountModel3D } from '@ducking-mind/proxy-app-sdk/examples/model3d'
+
+const dispose = mountModel3D(container, app)
+```
+
 ## 用户资料与存储
 
 ```ts
@@ -457,7 +557,7 @@ const asset = await app.api.request('/media/assets/asset-id')
 const video = await fetch(asset.url)
 ```
 
-支持的请求类型包括模型目录、文本生成、消息生成、图片生成与编辑、视频、音乐和音色设计任务。`/embeddings`、TTS 以及视频、音乐、音色的历史 `/content` 代理不属于当前 Gateway 数据面；媒体完成后使用 `asset_id` 或服务端返回的短期签名 URL。实际模型与操作范围取决于用户账户权益、模型目录和 Gateway 路由策略；App Session scope 当前不对已 allow-list 的接口逐项限权，`manifest.apis` 用于兼容性描述。应用不能指定上游服务商，也不能提交服务商凭证。
+支持的请求类型包括模型目录、文本生成、消息生成、图片生成、编辑与变换、视频、3D、音乐和音色设计任务。`/embeddings`、TTS 以及视频、音乐、音色的历史 `/content` 代理不属于当前 Gateway 数据面；媒体完成后使用 `asset_id` 或服务端返回的短期签名 URL。实际模型与操作范围取决于用户账户权益、模型目录和 Gateway 路由策略；App Session scope 当前不对已 allow-list 的接口逐项限权，`manifest.apis` 用于兼容性描述。应用不能指定上游服务商，也不能提交服务商凭证。
 
 视频创建响应丢失时，可用 `GET /videos/by-idempotency-key/{key}` 只读查找原任务，
 无需重新上传参考图。`key` 是创建时发送的原始 `Idempotency-Key`，支持 1–128 位
@@ -472,7 +572,7 @@ const video = await fetch(asset.url)
 响应包含稳定 `asset_id`，以及可能过期的 `content_url`；重新打开画布后应通过任务接口或
 `GET /media/assets/{id}` 获取新的交付地址，不能把签名 URL 永久写入 KV。
 
-音色设计是当前公开的音频能力。它返回可复用的 `voice_id` 和试听资产；平台当前不提供 TTS 创建、查询、取消或内容下载路由：
+公开音频能力包括音乐生成和音色设计。后者返回可复用的 `voice_id` 和试听资产。平台当前不提供 TTS 创建、查询、取消或内容下载路由。
 
 ```ts
 const voices = await app.api.request('/voice-design/models')
@@ -497,12 +597,12 @@ const voice = await app.api.request('/voice-design/generations', {
 
 ### 媒体资产管理
 
-图片、视频和音乐任务完成后，平台会托管生成的媒体资产。应用可通过 `app.api.request()` 管理
+图片、视频、3D 和音乐任务完成后，平台会托管生成的媒体资产。应用可通过 `app.api.request()` 管理
 当前应用和用户范围内的资产；这些接口需要 `platform.images.read` 权限。资产列表中的 `url` 是
 短期地址，不能写入 KV 作为永久链接，过期后应重新读取列表或任务结果。
 
 应用可以使用 SDK 的 `uploadApplicationMediaAsset()` 保存需要长期恢复或重复使用的图片、视频或音频，文件最大 100 MiB。
-SDK 通过 `POST /media/assets/upload-intents` 获取短期对象存储 PUT 地址，再确认上传；只有旧 Gateway 明确没有直传路由时才兼容 multipart。
+SDK 通过 `POST /media/assets/upload-intents` 获取短期对象存储 PUT 地址，再确认上传。失败后应保留原上传幂等键。
 COS 或确认服务故障不会让 SDK 把文件再发一次到 Gateway。响应返回稳定的资产 `id` 和短期 `url`；应用应保存 `id`，预览或复用时通过
 `GET /media/assets/{id}` 刷新地址，不要把文件或 Base64 内容写入 KV。只供一次上游请求使用的图片编辑参考图可直接以 multipart 发送到
 `POST /v1/images/edits`，无需先创建可复用媒体资产。
@@ -513,7 +613,9 @@ COS 或确认服务故障不会让 SDK 把文件再发一次到 Gateway。响应
 | `POST /v1/media/assets/upload-intents` | 为持久化媒体申请对象存储直传意图，仅提交文件元数据。 |
 | `PUT upload_url` | 将媒体字节直接上传至短期签名的对象存储地址。 |
 | `POST /v1/media/assets/{id}/complete` | 验证对象元数据并完成资产托管。 |
-| `POST /v1/media/assets` | 兼容未提供直传路由的旧 Gateway multipart 上传。 |
+| `DELETE /v1/media/assets/{id}/upload-intent` | 终止未完成的直传意图。 |
+| `GET /v1/media/assets/{id}` | 查看元数据，刷新短期下载地址。 |
+| `PATCH /v1/media/assets/{id}` | 携带最新 `expected_revision` 更新元数据或收藏状态。 |
 | `GET /v1/media/assets?page=1&limit=20` | 分页列出当前应用和用户的已保存资产，返回 `items`、`total`、`page`、`limit`。 |
 | `DELETE /v1/media/assets/{id}` | 删除当前应用和用户拥有的资产，成功返回 `{ deleted: true }`。删除不可逆。 |
 

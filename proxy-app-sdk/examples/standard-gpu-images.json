@@ -1,0 +1,30 @@
+{
+  "image": {
+    "standard_model": "image@1",
+    "operation": "generation",
+    "execution": "gpu_only",
+    "output": {
+      "count": 1,
+      "size": "1024x1024",
+      "format": "png"
+    }
+  },
+  "edit": {
+    "standard_model": "image@1",
+    "operation": "edit",
+    "execution": "gpu_only",
+    "reference_counts": {
+      "reference_image": 1
+    },
+    "input_profile": {
+      "source_image": {
+        "probe_id": "<source_image.probe_id>"
+      }
+    },
+    "output": {
+      "count": 1,
+      "size": "1024x1024",
+      "format": "png"
+    }
+  }
+}

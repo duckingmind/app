@@ -21,7 +21,7 @@ export type ConversationLike = {
   messages: ConversationMessage[]
 }
 
-export function sortConversations<T extends ConversationLike>(value: T[], limit = 20) {
+export function sortConversations<T extends ConversationLike>(value: T[], limit = value.length) {
   return [...value].sort((a, b) => {
     const updated = b.updatedAt.localeCompare(a.updatedAt)
     if (updated) return updated

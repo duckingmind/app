@@ -1,6 +1,6 @@
 {
   "name": "@ducking-mind/proxy-app-sdk",
-  "version": "0.2.0",
+  "version": "0.2.3",
   "description": "TypeScript SDK for duckingmind apps using server, direct, local and Electron runtimes",
   "repository": {
     "type": "git",
@@ -19,6 +19,12 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./examples/model3d": {
+      "types": "./examples/model3d/studio.d.ts",
+      "default": "./examples/model3d/studio.js"
+    },
+    "./examples/standard-estimates.json": "./examples/standard-estimates.json",
+    "./examples/standard-gpu-images.json": "./examples/standard-gpu-images.json",
     "./vite": {
       "types": "./dist/vite.d.ts",
       "default": "./dist/vite.js"
@@ -36,13 +42,19 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsc -w -p tsconfig.json",
     "test": "npm run build && node --experimental-strip-types --test tests/*.test.ts",
-    "prepublishOnly": "npm run build"
+    "prepack": "npm run build"
   },
   "publishConfig": {
     "access": "public"
   },
   "files": [
-    "dist"
+    "dist",
+    "STANDARD_MODELS.md",
+    "examples/standard-estimates.json",
+    "examples/standard-gpu-images.json",
+    "examples/model3d/studio.js",
+    "examples/model3d/studio.d.ts",
+    "examples/model3d/viewer.js"
   ],
   "devDependencies": {
     "typescript": "^5.2.2"

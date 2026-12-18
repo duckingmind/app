@@ -307,6 +307,50 @@ export function modelDurationOptions(model?: CreativeModel) {
   return options
 }
 
+export function selectedOption(value: string, options: string[], model: CreativeModel | undefined, fallbackKey: string) {
+  if (options.includes(value)) return value
+  const defaults = model?.default_parameters || model?.platform_capabilities?.default_parameters as Record<string, unknown> | undefined
+  const fallback = defaults?.[fallbackKey]
+  if ((typeof fallback === 'string' || typeof fallback === 'number') && options.includes(String(fallback))) return String(fallback)
+  return options[0] || ''
+}
+
+type VideoDraft = { duration: string; resolution: string; aspectRatio: string }
+
+// Chat submits text or ordinary reference images. Use the same dimensions in the picker and request.
+export function videoSelection(model: CreativeModel | undefined, draft: VideoDraft, imageCount: number) {
+  const id = creativeModelId(model || {})
+  const h3 = id === 'minimax-h3'
+  const modes = capability(model, 'output_constraints') as {
+    by_input_mode?: Record<string, { supported_aspect_ratios?: string[]; default_aspect_ratio?: string }>
+  } | undefined
+  const policy = h3 ? modes?.by_input_mode?.[imageCount ? 'references' : 'text'] : undefined
+  const durations = modelDurationOptions(model)
+  const duration = selectedOption(draft.duration, durations, model, 'duration')
+  const supported = modelValues(model, 'supported_resolutions', 'resolution')
+  const resolutions = supported.length ? supported : modelValues(model, 'resolution_tiers', 'resolution_tier')
+  const resolution = selectedOption(draft.resolution, resolutions, model, 'resolution')
+  const dimensions = {
+    input_mode: imageCount ? 'reference_image' : 'text',
+    ...(Number(duration) > 0 ? { duration: Number(duration) } : {}),
+    ...(resolution ? { resolution } : {}),
+    ...(model?.supports_audio_generation ? { generate_audio: true } : {}),
+  }
+  const declared = policy?.supported_aspect_ratios ?? modelValues(model, 'supported_aspect_ratios', 'aspect_ratio')
+  const ratios = h3 ? declared.filter(ratio => /^[1-9]\d*:[1-9]\d*$/.test(ratio)) : declared
+  if (h3 && !ratios.length) ratios.push('16:9')
+  const savedAdaptive = h3 && /^(adaptive|auto)$/i.test(draft.aspectRatio.trim())
+  const publishedDefault = policy?.default_aspect_ratio || modelDefaults(model).aspect_ratio
+  const defaultRatio = typeof publishedDefault === 'string' && ratios.includes(publishedDefault)
+    ? publishedDefault : '16:9'
+  const preferred = h3 && !ratios.includes(draft.aspectRatio) ? defaultRatio : draft.aspectRatio
+  const ratio = savedAdaptive ? '' : selectedOption(preferred, ratios, model, 'aspect_ratio')
+  return {
+    duration, durations, resolutions, ratios, savedAdaptive,
+    parameters: { ...dimensions, ...(ratio ? { aspect_ratio: ratio } : {}) },
+  }
+}
+
 export function taskIdFrom(value: unknown): string {
   if (!isRecord(value)) return ''
   const details = isRecord(value.details) ? value.details : {}

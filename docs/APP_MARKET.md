@@ -59,7 +59,7 @@ manifest 位于应用源码根目录，并会被放在发布压缩包根目录�
 | 字段 | 可选值 | 用途 |
 | --- | --- | --- |
 | `permissions` | `user.profile.read`、`platform.capabilities.read`、`storage.user`、`notification`、`theme.read`、`locale.read` | 宿主权限，可省略；默认提供全部公开权限，显式列表可缩小宿主范围。 |
-| `apis` | `model.responses`、`model.chat`、`model.messages`、`model.images`、`model.videos`、`model.music`、`model.voice_design` | 兼容性的能力元数据，可省略；不参与 Gateway 授权。`model.embeddings`、`model.tts` 等历史值仅为旧包兼容保留，不代表当前存在对应路由。实际调用由平台签发的 App Session 或 API Key scope、账户权益和路由策略决定。 |
+| `apis` | `model.responses`、`model.chat`、`model.messages`、`model.images`、`model.videos`、`model.models3d`、`model.music`、`model.voice_design` | 兼容性的能力元数据，可省略；不参与 Gateway 授权。`model.embeddings`、`model.tts` 等历史值仅为旧包兼容保留，不代表当前存在对应路由。实际调用由平台签发的 App Session 或 API Key scope、账户权益和路由策略决定。 |
 | `functions` | `request`、`task`，可按需声明一种或两种 | `entry` 指向包内 `runtime/` 下的 `.js` 或 `.mjs` 文件。Admin 提取私有函数源码，Gateway 按 App Session 绑定的版本调用。见[服务端 Runtime](APP_DEVELOPMENT.md#接入服务端-runtime)。 |
 | `pricing.mode` | `commission` | 可选的兼容元数据；正式收费在“我的应用”中设置，首次申请开放和新版本发布必须使用抽成。 |
 

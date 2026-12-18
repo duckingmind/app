@@ -43,7 +43,7 @@ test('task generates through Gateway and persists the result with task idempoten
   assert.equal(result.model, 'text-model')
   assert.equal(result.request_id, 'gateway-request-1')
   assert.deepEqual(calls.map(call => new URL(call.path, 'https://gateway.test').pathname), [
-    '/storage/shared/items', '/responses', '/storage/shared/items',
+    '/storage/shared/items', '/responses', '/storage/shared/items', '/storage/shared/items',
   ])
   assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {
     model: 'text-model', input: '创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试',
@@ -56,6 +56,10 @@ test('task generates through Gateway and persists the result with task idempoten
   assert.equal(stored.value.id, task.id)
   assert.equal(stored.value.html, html)
   assert.equal('userName' in stored.value, false)
+  const indexKey = new URL(calls[3].path, 'https://gateway.test').searchParams.get('key')
+  assert.equal(indexKey, `pelican/recent/${9_999_999_999_999 - Date.parse(task.createdAt)}/${task.id}`)
+  assert.deepEqual(JSON.parse(String(calls[3].init?.body)), { value: { id: task.id, generatedAt: task.createdAt }, expected_revision: 0 })
+  assert.equal(new Headers(calls[3].init?.headers).get('idempotency-key'), 'gallery-index:task-123')
   assert.equal(progress.at(-1)?.percent, 100)
 })
 
@@ -78,7 +82,8 @@ test('replayed task returns the existing gallery record without charging the mod
   const result = await taskFunction.handle(task, context as never)
   assert.equal(result.saved, true)
   assert.equal(result.request_id, 'gateway-request-1')
-  assert.equal(calls.length, 1)
+  assert.equal(calls.length, 2)
+  assert.match(decodeURIComponent(calls[1]), /pelican\/recent\/\d{13}\/task-123/)
   assert.match(calls[0], /^\/storage\/shared\/items\?key=/)
 })
 
@@ -114,4 +119,28 @@ test('a retried task reuses its Gateway idempotency key after a transient model 
 
   assert.equal(result.saved, true)
   assert.deepEqual(modelKeys, [task.idempotencyKey, task.idempotencyKey])
+})
+
+test('a missing index does not turn a confirmed gallery write into a failed or billable retry', async () => {
+  let modelCalls = 0
+  let canonical: unknown
+  const context = {
+    reportProgress: async () => {},
+    platform: { request: async (path: string, init?: RequestInit) => {
+      if (path === '/responses') {
+        modelCalls++
+        return Response.json({ output_text: '<svg></svg>' })
+      }
+      const key = new URL(path, 'https://gateway.test').searchParams.get('key')!
+      if (key.startsWith('pelican/recent/')) throw new Error('index temporarily unavailable')
+      if (init?.method === 'PUT') {
+        canonical = JSON.parse(String(init.body)).value
+        return Response.json({ data: { success: true } })
+      }
+      return Response.json({ data: canonical ? { value: canonical } : null })
+    } },
+  }
+  assert.equal((await taskFunction.handle(task, context as never)).saved, true)
+  assert.equal((await taskFunction.handle(task, context as never)).saved, true)
+  assert.equal(modelCalls, 1)
 })

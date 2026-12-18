@@ -3,12 +3,13 @@ import { AlertCircle, Check, CheckCircle2, ChevronDown, Feather, Info, Loader2, 
 import { AppSdkError, createAppClient, readAppSessionFromStorage, type AppSession } from '@ducking-mind/proxy-app-sdk'
 import appManifest from '../manifest.json'
 import { discardStalePelicanSessions, pelicanSessionEndedCode, refreshPelicanAppSession, refreshPelicanDevelopmentSession } from './pelican-session'
-import { mergeGalleryItems, type GalleryItem } from './gallery-storage'
+import { createGalleryReader, galleryItemFromEntry, GALLERY_PAGE_SIZE, GALLERY_PREFIX, mergeGalleryItems, type GalleryItem } from './gallery-storage'
 import {
   generationTaskStorageKeys,
   generationTaskSubmission,
-  readPendingGenerationSubmission,
-  readStoredGenerationTask,
+  restoreGenerationTracking,
+  type PendingGenerationSubmission,
+  type StoredGenerationTask,
   writePendingGenerationSubmission,
   writeStoredGenerationTask,
 } from './gateway'
@@ -57,18 +58,15 @@ const app = createAppClient(appManifest.id, {
   localAppVersion: appManifest.version,
 })
 runtimeClient = app
-const PROMPT = '创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试'
-const GALLERY_PREFIX = 'pelican/results/'
-const GALLERY_PAGE_SIZE = 100
-const GENERATION_TASK_STORAGE_KEYS = generationTaskStorageKeys(appManifest.id, appManifest.version)
-
+type ResourceStatus = 'loading' | 'ready' | 'error'
+type GalleryReader = ReturnType<typeof createGalleryReader>
 type ReasoningLevel = { effort?: string; description?: string }
 type Model = { id?: string; model?: string; slug?: string; name?: string; display_name?: string; type?: string; model_type?: string; modality?: string; default_reasoning_level?: string | null; supported_reasoning_levels?: ReasoningLevel[] }
 type UserProfile = { id?: string; email?: string; username?: string; name?: string; avatar_url?: string }
 type ErrorDetail = { message: string; requestId?: string; code?: string }
 type Toast = ErrorDetail & { id: number; kind: 'error' | 'success' | 'info' }
 type TaskPlaceholder = {
-  phase: 'submitting' | 'checking' | 'queued' | 'running' | 'saving' | 'retrying' | 'canceling'
+  phase: 'unconfirmed' | 'submitting' | 'checking' | 'queued' | 'running' | 'saving' | 'retrying' | 'canceling'
   message: string
   percent?: number
   runtime?: { elapsed_ms?: number; heartbeat_age_ms?: number; heartbeat_stale?: boolean }
@@ -84,8 +82,8 @@ type AppFunctionTask<T = unknown> = {
 }
 type GenerationTaskResult = { saved?: boolean; item_id?: string; model?: string; reasoning_effort?: string; request_id?: string }
 
-const AUTH_ERROR_CODES = new Set(['APP_LOGIN_REQUIRED', 'APP_LOGIN_POPUP_BLOCKED', 'APP_LOGIN_TIMEOUT', 'APP_LOGIN_FAILED', 'APP_LOGIN_CANCELLED', 'APP_LOGIN_NOT_ALLOWED', 'APP_LOGIN_SESSION_EXPIRED', 'APP_LOGIN_TOKEN_INVALID', 'APP_LOGIN_STATE_INVALID', 'APP_LOGIN_UNAVAILABLE', 'DEVICE_TOKEN_INVALID', 'APP_SESSION_AUTH_REQUIRED', 'APP_SESSION_EXPIRED', 'APP_SESSION_INVALID', 'APP_SESSION_REVOKED', 'APP_ACCOUNT_CHANGED', 'insufficient_scope', 'APP_PERMISSION_DENIED'])
-const SESSION_ERROR_CODES = new Set(['APP_LOGIN_REQUIRED', 'APP_LOGIN_SESSION_EXPIRED', 'APP_LOGIN_NOT_ALLOWED', 'DEVICE_TOKEN_INVALID', 'APP_SESSION_AUTH_REQUIRED', 'APP_SESSION_EXPIRED', 'APP_SESSION_INVALID', 'APP_SESSION_REVOKED', 'APP_AUTH_CHANGED', 'APP_ACCOUNT_CHANGED'])
+const AUTH_ERROR_CODES = new Set(['APP_SESSION_UNAVAILABLE', 'APP_LOGIN_REQUIRED', 'APP_LOGIN_POPUP_BLOCKED', 'APP_LOGIN_TIMEOUT', 'APP_LOGIN_FAILED', 'APP_LOGIN_CANCELLED', 'APP_LOGIN_NOT_ALLOWED', 'APP_LOGIN_SESSION_EXPIRED', 'APP_LOGIN_TOKEN_INVALID', 'APP_LOGIN_STATE_INVALID', 'APP_LOGIN_UNAVAILABLE', 'DEVICE_TOKEN_INVALID', 'APP_SESSION_AUTH_REQUIRED', 'APP_SESSION_EXPIRED', 'APP_SESSION_INVALID', 'APP_SESSION_REVOKED', 'APP_ACCOUNT_CHANGED', 'insufficient_scope', 'APP_PERMISSION_DENIED'])
+const SESSION_ERROR_CODES = new Set(['APP_SESSION_UNAVAILABLE', 'APP_LOGIN_REQUIRED', 'APP_LOGIN_SESSION_EXPIRED', 'APP_LOGIN_NOT_ALLOWED', 'DEVICE_TOKEN_INVALID', 'APP_SESSION_AUTH_REQUIRED', 'APP_SESSION_EXPIRED', 'APP_SESSION_INVALID', 'APP_SESSION_REVOKED', 'APP_AUTH_CHANGED', 'APP_ACCOUNT_CHANGED'])
 
 function record(value: unknown): Record<string, unknown> | null { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null }
 function modelsOf(value: unknown): Model[] {
@@ -138,9 +136,6 @@ function taskTrackingStorage(): Storage | null {
   try { return typeof window === 'undefined' ? null : window.localStorage } catch { return null }
 }
 
-function normalizeStoredUserName(value: string) {
-  return value === '当前用户' || value === '未获取到用户' ? '未知用户' : value
-}
 function extractHtml(value: string) {
   const candidates = [...value.matchAll(/```(?:html|xml|svg)?\s*([\s\S]*?)```/gi)].map(match => match[1].trim())
   candidates.push(value.trim())
@@ -267,14 +262,15 @@ function AppSelect({ value, options, onChange, placeholder, ariaLabel, disabled 
 
 function GalleryTaskPlaceholder({ task, requestId, model }: { task: TaskPlaceholder; requestId?: string; model?: string }) {
   const labels: Record<TaskPlaceholder['phase'], string> = {
-    submitting: '提交中', checking: '恢复任务中', queued: '排队中', running: '正在生成',
+    unconfirmed: '等待确认', submitting: '提交中', checking: '恢复任务中', queued: '排队中', running: '正在生成',
     saving: '载入结果中', retrying: '连接重试中', canceling: '正在取消',
   }
-  return <article className="gallery-card gallery-task-card" aria-busy="true" aria-label={`动画任务${labels[task.phase]}`}>
+  const busy = task.phase !== 'unconfirmed'
+  return <article className="gallery-card gallery-task-card" aria-busy={busy} aria-label={`动画任务${labels[task.phase]}`}>
     <div className={`gallery-preview task-preview task-preview-${task.phase}`}>
       <div className="task-preview-art" aria-hidden="true"><span/><span/><span/><Sparkles size={24}/></div>
-      <div className="task-preview-status" role="status" aria-live="polite"><Loader2 size={16} className="spin"/><span>{labels[task.phase]}</span></div>
-      <div className={`task-progress${task.percent === undefined ? ' is-indeterminate' : ''}`} role="progressbar" aria-label={task.message} aria-valuemin={0} aria-valuemax={100} {...(task.percent === undefined ? {} : { 'aria-valuenow': Math.round(task.percent) })}><span style={{ width: task.percent === undefined ? '36%' : `${Math.round(task.percent)}%` }}/></div>
+      <div className="task-preview-status" role="status" aria-live="polite">{busy ? <Loader2 size={16} className="spin"/> : <Info size={16}/>}<span>{labels[task.phase]}</span></div>
+      {busy && <div className={`task-progress${task.percent === undefined ? ' is-indeterminate' : ''}`} role="progressbar" aria-label={task.message} aria-valuemin={0} aria-valuemax={100} {...(task.percent === undefined ? {} : { 'aria-valuenow': Math.round(task.percent) })}><span style={{ width: task.percent === undefined ? '36%' : `${Math.round(task.percent)}%` }}/></div>}
     </div>
     <div className="gallery-meta task-meta"><strong>{task.message}</strong><span>{model ? `模型：${model}` : 'SVG 动画生成'}</span></div>
     {requestId && <div className="gallery-actions"><span className="request-id" title={requestId}>请求编号：{requestId}</span></div>}
@@ -283,6 +279,7 @@ function GalleryTaskPlaceholder({ task, requestId, model }: { task: TaskPlacehol
 
 function errorDetail(error: unknown): ErrorDetail {
   const e = error as Partial<AppSdkError> & { message?: string }
+  if (e.code === 'APP_LOGIN_POPUP_BLOCKED') return { code: e.code, message: '请允许此页面打开登录窗口，然后重试。' }
   const message = e.code === 'APP_SESSION_UNAVAILABLE'
     ? import.meta.env.DEV
       ? '本地应用会话尚未准备好，请通过 proxy-app dev 启动后登录平台。'
@@ -337,12 +334,6 @@ function runtimeActivity(task: AppFunctionTask<GenerationTaskResult>) {
   if (runtime.phase === 'platform_response_body') return { message: `已收到响应，正在读取模型返回内容${elapsed ? `（已运行 ${elapsed}）` : ''}。`, runtime }
   return { message: task.progress?.message || `服务端正在运行，Runtime 心跳正常${elapsed ? `（已运行 ${elapsed}）` : ''}。`, runtime }
 }
-function validGalleryItem(value: unknown): value is GalleryItem {
-  const item = record(value)
-  // Author identity is supplied by shared KV metadata. Never accept the
-  // client-provided userName/userId fields inside the stored value.
-  return Boolean(item && typeof item.id === 'string' && typeof item.model === 'string' && typeof item.generatedAt === 'string' && typeof item.raw === 'string' && typeof item.html === 'string')
-}
 function isStorageScopeError(cause: unknown) {
   const detail = errorDetail(cause)
   return detail.code === 'insufficient_scope' || detail.code === 'APP_PERMISSION_DENIED' || /storage\.user|app permission is not granted/i.test(detail.message)
@@ -352,42 +343,36 @@ function storageReadToast(cause: unknown): ErrorDetail {
   if (isStorageScopeError(cause)) {
     return {
       ...detail,
-      message: '平台 KV 读取被拒绝，当前没有可展示的生成结果。请更新平台服务并重新打开应用，获取包含 KV 能力的新会话。',
+      message: '当前账户没有共享画廊的读取权限。',
     }
   }
   if (detail.code === 'APP_SESSION_AUTH_REQUIRED' || detail.code === 'DEVICE_TOKEN_INVALID' || detail.code === 'APP_SESSION_EXPIRED' || detail.code === 'APP_SESSION_INVALID' || detail.code === 'APP_SESSION_REVOKED' || detail.code === 'APP_AUTH_CHANGED') {
     return { ...detail, message: '平台会话已失效，当前没有可展示的生成结果。请重新打开应用或登录平台。' }
   }
-  return { ...detail, message: `平台 KV 暂时无法读取，当前没有可展示的生成结果：${detail.message}` }
+  return { ...detail, message: `暂时无法加载画廊，稍后可以重试。${detail.message}` }
 }
-async function loadGallery() {
-  let cloud: GalleryItem[] = []
-  let kvError: unknown
-  try {
-    // Results belong to the application gallery, not the current user's
-    // private space. The SDK derives this namespace from the App Session;
-    // callers cannot select a scope or impersonate another app/user.
-    let cursor: string | undefined
-    do {
-      const page = await app.sharedStorage.list({ prefix: GALLERY_PREFIX, limit: GALLERY_PAGE_SIZE, ...(cursor ? { cursor } : {}) })
-      if (page.keys.length) {
-        const entries = await app.sharedStorage.getEntries<GalleryItem>(page.keys)
-        for (const entry of Object.values(entries)) {
-          if (!entry || !validGalleryItem(entry.value)) continue
-          const author = entry.author
-          cloud.push({
-            ...entry.value,
-            userId: author?.id,
-            userName: normalizeStoredUserName(author?.name || '未知用户'),
-          })
-        }
-      }
-      cursor = page.nextCursor
-    } while (cursor)
-  } catch (cause) { kvError = cause }
-  const items = mergeGalleryItems(cloud).map(item => ({ ...item, userName: normalizeStoredUserName(item.userName) })).map(item => item.html && hasPreviewMarkup(item.html) ? item : { ...item, html: extractHtml(item.raw) })
-  return { items, kvError }
-}
+// Task polling should not parse every saved animation on every heartbeat.
+const GalleryCard = React.memo(function GalleryCard({ item }: { item: GalleryItem }) {
+  const preview = previewDocument(item.html && hasPreviewMarkup(item.html) ? item.html : extractHtml(item.raw))
+  return <article className="gallery-card">
+    <div className="gallery-preview">
+      {preview ? <iframe
+        title={`${item.model} SVG 动画预览`}
+        srcDoc={preview}
+        sandbox=""
+        referrerPolicy="no-referrer"
+        loading="lazy"
+      /> : <div className="gallery-preview-empty"><Sparkles size={20}/><span>模型未返回可预览的 HTML / SVG</span></div>}
+    </div>
+    <div className="gallery-meta">
+      <strong>模型：{item.model}</strong>
+      <span>用户：{item.userName}</span>
+      <span>强度：{item.reasoningEffort ? `${reasoningLabel(item.reasoningEffort)}（${item.reasoningEffort}）` : '默认'}</span>
+      <time dateTime={item.generatedAt}>{formatDate(item.generatedAt)}</time>
+    </div>
+    <div className="gallery-actions"><span className="request-id" title={item.requestId || '请求编号'}>请求编号：{item.requestId || '-'}</span></div>
+  </article>
+})
 
 export default function App() {
   const [models, setModels] = useState<Model[]>([])
@@ -397,16 +382,29 @@ export default function App() {
   const [toast, setToast] = useState<Toast | null>(null)
   const toastTimerRef = useRef<number | null>(null)
   const [reload, setReload] = useState(0)
-  const [sessionReady, setSessionReady] = useState(false)
+  const [sessionScope, setSessionScope] = useState('')
+  const sessionRevision = useRef(0)
+  const trackingKeys = useRef<ReturnType<typeof generationTaskStorageKeys> | null>(null)
+  const [profileStatus, setProfileStatus] = useState<ResourceStatus>('loading')
+  const [profileAttempt, setProfileAttempt] = useState(0)
+  const [modelStatus, setModelStatus] = useState<ResourceStatus>('loading')
+  const [modelAttempt, setModelAttempt] = useState(0)
+  const [galleryStatus, setGalleryStatus] = useState<ResourceStatus>('loading')
+  const [galleryPage, setGalleryPage] = useState(0)
+  const [galleryMore, setGalleryMore] = useState(false)
+  const [galleryAttempt, setGalleryAttempt] = useState(0)
+  const galleryReader = useRef<GalleryReader | null>(null)
+  const galleryTarget = useRef(0)
+  const latestResult = useRef<GalleryItem | null>(null)
+  const sessionReady = Boolean(sessionScope) && profileStatus === 'ready'
   const [loggingIn, setLoggingIn] = useState(false)
+  const [needsLogin, setNeedsLogin] = useState(false)
   const [userName, setUserName] = useState('读取中…')
   const [userEmail, setUserEmail] = useState('')
   const [gallery, setGallery] = useState<GalleryItem[]>([])
-  const [activeTask, setActiveTask] = useState(() => readStoredGenerationTask(taskTrackingStorage(), GENERATION_TASK_STORAGE_KEYS.activeTask))
-  const [pendingSubmission, setPendingSubmission] = useState(() => readPendingGenerationSubmission(taskTrackingStorage(), GENERATION_TASK_STORAGE_KEYS.pendingSubmission))
-  const [taskPlaceholder, setTaskPlaceholder] = useState<TaskPlaceholder | null>(() => activeTask
-    ? { phase: 'checking', message: '正在恢复服务端任务…' }
-    : pendingSubmission ? { phase: 'checking', message: '正在确认任务提交状态…' } : null)
+  const [activeTask, setActiveTask] = useState<StoredGenerationTask | null>(null)
+  const [pendingSubmission, setPendingSubmission] = useState<PendingGenerationSubmission | null>(null)
+  const [taskPlaceholder, setTaskPlaceholder] = useState<TaskPlaceholder | null>(null)
   const activeTaskRef = useRef(activeTask)
   const pendingSubmissionRef = useRef(pendingSubmission)
   const activeTaskIdRef = useRef<string | null>(activeTask?.taskId || null)
@@ -440,20 +438,20 @@ export default function App() {
   function saveActiveTask(value: typeof activeTask) {
     activeTaskRef.current = value
     activeTaskIdRef.current = value?.taskId || null
-    writeStoredGenerationTask(taskTrackingStorage(), GENERATION_TASK_STORAGE_KEYS.activeTask, value)
+    if (trackingKeys.current) writeStoredGenerationTask(taskTrackingStorage(), trackingKeys.current.activeTask, value)
     setActiveTask(value)
     if (!value && !pendingSubmissionRef.current) setTaskPlaceholder(null)
   }
 
   function savePendingSubmission(value: typeof pendingSubmission) {
     pendingSubmissionRef.current = value
-    writePendingGenerationSubmission(taskTrackingStorage(), GENERATION_TASK_STORAGE_KEYS.pendingSubmission, value)
+    if (trackingKeys.current) writePendingGenerationSubmission(taskTrackingStorage(), trackingKeys.current.pendingSubmission, value)
     setPendingSubmission(value)
     if (!value && !activeTaskRef.current) setTaskPlaceholder(null)
   }
 
   async function submitPendingGeneration(submission: NonNullable<typeof pendingSubmission>, recovering = false) {
-    if (submissionInFlightRef.current === submission.requestId) return
+    if (submissionInFlightRef.current || !sessionReady || submission.userId !== currentUserIdRef.current) return
     submissionInFlightRef.current = submission.requestId
     const controller = new AbortController()
     submissionAbortRef.current = controller
@@ -466,9 +464,12 @@ export default function App() {
         body: JSON.stringify(submission.submission),
         signal: controller.signal,
       })
+      if (controller.signal.aborted || submissionAbortRef.current !== controller) return
       const taskId = submitted.task?.id
       if (!taskId) throw Object.assign(new Error('Gateway 未返回任务编号。'), { code: 'APP_RUNTIME_INVALID_TASK' })
-      saveActiveTask({ taskId, requestId: submission.requestId, ...(submission.userId ? { userId: submission.userId } : {}) })
+      const payload = submission.submission.payload
+      saveActiveTask({ taskId, requestId: submission.requestId, userId: submission.userId,
+        model: payload.model, modelName: payload.model_name, reasoningEffort: payload.reasoning_effort })
       if (pendingSubmissionRef.current?.requestId === submission.requestId) savePendingSubmission(null)
       setStatus('tracking')
       setTaskPlaceholder({
@@ -480,6 +481,7 @@ export default function App() {
       const error = cause as AppSdkError & { status?: number; statusCode?: number }
       const statusCode = error.statusCode || error.status
       const detail = errorDetail(cause)
+      if (isSessionError(cause)) { endSession(detail); return }
       if (statusCode && statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429) {
         if (pendingSubmissionRef.current?.requestId === submission.requestId) savePendingSubmission(null)
         setStatus('error')
@@ -487,11 +489,13 @@ export default function App() {
         return
       }
       setStatus('error')
-      setTaskPlaceholder({ phase: 'retrying', message: '暂时无法确认提交结果；可以重试提交。' })
-      showToast({ message: `Gateway 暂未确认提交；重试会复用同一个幂等键：${detail.message}`, code: detail.code, requestId: detail.requestId || submission.requestId }, 'info')
+      setTaskPlaceholder({ phase: 'unconfirmed', message: '提交结果待确认，原模型和思考强度已保留。' })
+      showToast({ message: '未收到提交回执。点击“继续确认原任务”将使用原请求编号。', code: detail.code, requestId: detail.requestId || submission.requestId }, 'info')
     } finally {
-      if (submissionInFlightRef.current === submission.requestId) submissionInFlightRef.current = null
-      if (submissionAbortRef.current === controller) submissionAbortRef.current = null
+      if (submissionAbortRef.current === controller) {
+        submissionInFlightRef.current = null
+        submissionAbortRef.current = null
+      }
     }
   }
 
@@ -500,24 +504,53 @@ export default function App() {
     submissionAbortRef.current?.abort()
   }, [])
 
+  function detachSession() {
+    sessionRevision.current++
+    submissionAbortRef.current?.abort()
+    submissionInFlightRef.current = null
+    submissionAbortRef.current = null
+    galleryReader.current?.dispose()
+    galleryReader.current = null
+    latestResult.current = null
+    trackingKeys.current = null
+    currentUserIdRef.current = ''
+    activeTaskRef.current = null
+    activeTaskIdRef.current = null
+    pendingSubmissionRef.current = null
+    setActiveTask(null)
+    setPendingSubmission(null)
+    setTaskPlaceholder(null)
+    setSessionScope('')
+    setModels([])
+    setSelectedModel('')
+    setSelectedReasoning('')
+    setUserName('登录信息不可用')
+    setUserEmail('')
+    setGallery([])
+    setGalleryMore(false)
+    setGalleryPage(0)
+    setProfileStatus('loading')
+    setModelStatus('loading')
+    setGalleryStatus('loading')
+  }
+
+  function endSession(detail: ErrorDetail) {
+    detachSession()
+    setNeedsLogin(Boolean(canInteractiveLogin && detail.code && SESSION_ERROR_CODES.has(detail.code) && detail.code !== 'APP_ACCOUNT_CHANGED'))
+    setStatus('error')
+    showToast(detail, 'error', true)
+  }
+
   useEffect(() => {
     const sessionEnded = (event: Event) => {
       const detail = (event as CustomEvent<{ appId?: string; code?: string }>).detail
-      if (!detail || detail.appId !== appManifest.id) return
-      submissionAbortRef.current?.abort()
-      currentUserIdRef.current = ''
-      setSessionReady(false)
-      setModels([])
-      setSelectedModel('')
-      setSelectedReasoning('')
-      setGallery([])
-      setStatus('error')
-      showToast({
+      if (detail?.appId !== appManifest.id) return
+      endSession({
         code: detail.code,
         message: detail.code === 'APP_ACCOUNT_CHANGED'
-          ? '平台账户已切换，Pelican 已暂停旧账户任务；请重新登录后继续。'
-          : 'Pelican 登录状态已失效，请重新登录后继续。',
-      }, 'error', true)
+          ? '平台账户已切换，已暂停原账户的任务跟踪。请重新登录。'
+          : '登录状态已失效，请重新登录后继续。',
+      })
     }
     window.addEventListener('proxy-app:session-ended', sessionEnded)
     return () => window.removeEventListener('proxy-app:session-ended', sessionEnded)
@@ -536,69 +569,108 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    let active = true
-    setSessionReady(false)
+    const revision = ++sessionRevision.current
     setStatus('loading')
     setUserName('读取中…')
-    setUserEmail('')
-    setGallery([])
-    app.platform.createSession().then(async session => {
-      if (session.app_version !== appManifest.version) {
-        throw new AppSdkError('APP_SESSION_VERSION_MISMATCH', '应用版本已更新，请重新打开应用。')
-      }
-      const [modelsResult, profileResult, savedResult] = await Promise.allSettled([app.api.request('/models'), app.user.getProfile(), loadGallery()])
-      if (!active) return
-      const saved = savedResult.status === 'fulfilled' ? savedResult.value : { items: [], kvError: savedResult.reason }
-      const profileReadFailed = profileResult.status === 'rejected'
-      const profileSessionFailed = profileReadFailed && isSessionError(profileResult.reason)
-      const profile = profileResult.status === 'fulfilled' ? profileResult.value as UserProfile : null
-      currentUserIdRef.current = typeof profile?.id === 'string' ? profile.id : ''
-      setSessionReady(true)
-      // A missing/unsupported profile route does not invalidate the App
-      // Session. Gallery entries still come only from the authenticated KV
-      // API; clear them only when authentication itself failed.
-      setGallery(profileSessionFailed ? [] : saved.items)
-      if (saved.kvError) {
-        showToast(storageReadToast(saved.kvError), 'error')
-      }
-      if (pendingSubmissionRef.current && profile?.id && pendingSubmissionRef.current.userId !== profile.id) {
-        savePendingSubmission(null)
-        showToast({ message: '已清除其他账户未确认的任务提交，请重新发起。' }, 'info')
-      }
-      if (activeTaskRef.current && profile?.id && activeTaskRef.current.userId && activeTaskRef.current.userId !== profile.id) {
-        saveActiveTask(null)
-        showToast({ message: '当前账户与保存的任务账户不同，已停止恢复该任务跟踪。' }, 'info')
-      }
-      const profileName = profile?.name || profile?.username || profile?.id || profile?.email
-      setUserName(profileName || (profileSessionFailed ? '登录信息不可用' : '当前平台账户'))
-      setUserEmail(profile?.email || '')
-      if (profileReadFailed) {
-        const detail = errorDetail(profileResult.reason)
-        const message = detail.code === 'APP_RUNTIME_METHOD_NOT_SUPPORTED'
-          ? '当前运行环境不支持用户资料接口，请更新本地开发代理后重试。'
-          : detail.code === 'not_found'
-            ? '平台未找到用户资料接口（not_found），用户名称暂不可显示。请检查资料接口路径或平台服务版本。'
-            : profileSessionFailed
-            ? '当前登录用户资料读取失败，请重新登录平台后重试。'
-            : `用户资料暂不可用，当前使用通用账户名称：${detail.message}`
-        showToast({ message, code: detail.code, requestId: detail.requestId }, 'error')
-      }
-      if (modelsResult.status === 'rejected') {
-        setGallery([])
-        setStatus('error')
-        showError(modelsResult.reason)
-        return
-      }
-      const available = modelsOf(modelsResult.value).filter(isTextModel).filter((item, index, all) => modelId(item) && all.findIndex(other => modelId(other) === modelId(item)) === index)
-      setModels(available)
-      const initialModel = available.find(item => modelId(item) === selectedModel) || available[0]
-      setSelectedModel(current => available.some(item => modelId(item) === current) ? current : modelId(available[0] || {}))
-      setSelectedReasoning(defaultReasoningLevel(initialModel))
-      setStatus(activeTaskIdRef.current ? 'tracking' : available.length ? 'ready' : 'error')
-      if (!available.length) showError({ message: '平台已连接，但没有可用的文本模型。' })
-    }).catch(cause => { if (active) { setUserName('登录信息不可用'); setUserEmail(''); setStatus('error'); showError(cause) } })
-    return () => { active = false }
+    app.platform.createSession().then(session => {
+      if (revision !== sessionRevision.current) return
+      if (session.app_version !== appManifest.version) throw new AppSdkError('APP_SESSION_VERSION_MISMATCH', '应用版本已更新，请重新打开应用。')
+      if (!session.account_scope) throw new AppSdkError('APP_LOGIN_REQUIRED', '请先登录平台账户。')
+      setNeedsLogin(false)
+      setSessionScope(session.account_scope)
+      setStatus('ready')
+    }).catch(cause => {
+      if (revision === sessionRevision.current) endSession(errorDetail(cause))
+    })
+    return () => { sessionRevision.current++ }
   }, [reload])
+
+  useEffect(() => {
+    if (!sessionScope) return
+    let active = true
+    const revision = sessionRevision.current
+    setModelStatus('loading')
+    app.api.request('/models').then(value => {
+      if (!active || revision !== sessionRevision.current) return
+      const available = modelsOf(value).filter(isTextModel).filter((item, index, all) => modelId(item) && all.findIndex(other => modelId(other) === modelId(item)) === index)
+      if (!available.length) throw new Error('当前账户没有可用的文本模型。')
+      setModels(available)
+      setSelectedModel(modelId(available[0]))
+      setSelectedReasoning(defaultReasoningLevel(available[0]))
+      setModelStatus('ready')
+    }).catch(cause => {
+      if (!active || revision !== sessionRevision.current) return
+      if (isSessionError(cause)) { endSession(errorDetail(cause)); return }
+      setModelStatus('error')
+      showError(cause)
+    })
+    return () => { active = false }
+  }, [sessionScope, modelAttempt])
+
+  useEffect(() => {
+    if (!sessionScope) return
+    let active = true
+    const revision = sessionRevision.current
+    setProfileStatus('loading')
+    app.user.getProfile().then(value => {
+      if (!active || revision !== sessionRevision.current) return
+      const profile = value as UserProfile
+      if (!profile?.id) throw new Error('账户标识未返回。')
+      currentUserIdRef.current = profile.id
+      setUserName(profile.name || profile.username || profile.email || profile.id)
+      setUserEmail(profile.email || '')
+      const restored = restoreGenerationTracking(taskTrackingStorage(), appManifest.id, appManifest.version, sessionScope, profile.id)
+      trackingKeys.current = restored.keys
+      activeTaskRef.current = restored.activeTask
+      activeTaskIdRef.current = restored.activeTask?.taskId || null
+      setActiveTask(restored.activeTask)
+      pendingSubmissionRef.current = restored.pendingSubmission
+      setPendingSubmission(restored.pendingSubmission)
+      if (restored.activeTask) {
+        if (restored.pendingSubmission?.requestId === restored.activeTask.requestId) savePendingSubmission(null)
+        setTaskPlaceholder({ phase: 'checking', message: '正在恢复服务端任务…' })
+      } else if (restored.pendingSubmission) {
+        setTaskPlaceholder({ phase: 'unconfirmed', message: '上次提交尚未确认，可继续查询原任务。' })
+      }
+      setProfileStatus('ready')
+    }).catch(cause => {
+      if (!active || revision !== sessionRevision.current) return
+      if (isSessionError(cause)) { endSession(errorDetail(cause)); return }
+      setProfileStatus('error')
+      setUserName('账户暂不可用')
+      showToast({ ...errorDetail(cause), message: '未能确认账户，已保留任务记录。请重新读取账户以继续。' }, 'error')
+    })
+    return () => { active = false }
+  }, [sessionScope, profileAttempt])
+
+  async function loadGalleryPage(reader: GalleryReader, page: number) {
+    setGalleryStatus('loading')
+    galleryTarget.current = page
+    try {
+      const result = await reader.read(page)
+      if (!result || galleryReader.current !== reader || galleryTarget.current !== page) return
+      setGallery(result.items)
+      setGalleryMore(result.hasMore)
+      setGalleryPage(page)
+      setGalleryStatus('ready')
+    } catch (cause) {
+      if (galleryReader.current !== reader || galleryTarget.current !== page) return
+      if (isSessionError(cause)) { endSession(errorDetail(cause)); return }
+      setGalleryStatus('error')
+      showToast(storageReadToast(cause), 'error')
+    }
+  }
+
+  useEffect(() => {
+    if (!sessionScope) return
+    const reader = createGalleryReader(app.sharedStorage, latestResult.current)
+    galleryReader.current = reader
+    void loadGalleryPage(reader, 0)
+    return () => {
+      reader.dispose()
+      if (galleryReader.current === reader) galleryReader.current = null
+    }
+  }, [sessionScope, galleryAttempt])
 
   useEffect(() => {
     if (!sessionReady || !activeTask) return
@@ -614,6 +686,7 @@ export default function App() {
       while (active && !controller.signal.aborted) {
         try {
           const response = await requestTask<GenerationTaskResult>(`/${encodeURIComponent(activeTask.taskId)}`, { signal: controller.signal })
+          if (!active || controller.signal.aborted || activeTaskIdRef.current !== activeTask.taskId) return
           const task = response.task
           if (task.status === 'queued' || task.status === 'running') {
             const progress = task.progress
@@ -662,13 +735,11 @@ export default function App() {
           try {
             const savedEntry = await app.sharedStorage.getEntry<GalleryItem>(`${GALLERY_PREFIX}${itemId}`)
             if (!active || activeTaskIdRef.current !== activeTask.taskId) return
-            if (savedEntry?.value && validGalleryItem(savedEntry.value)) {
-              const savedItem: GalleryItem = {
-                ...savedEntry.value,
-                userId: savedEntry.author?.id,
-                userName: normalizeStoredUserName(savedEntry.author?.name || '未知用户'),
-              }
-              setGallery(current => mergeGalleryItems([savedItem], current))
+            const savedItem = galleryItemFromEntry(savedEntry)
+            if (savedItem?.id === itemId) {
+              latestResult.current = savedItem
+              setGallery(current => mergeGalleryItems([savedItem], current).slice(0, GALLERY_PAGE_SIZE))
+              setGalleryAttempt(attempt => attempt + 1)
               setStatus('success')
               showToast({ message: '服务端生成完成，结果已保存。', requestId: completedResult.request_id || activeTask.requestId }, 'success')
             } else {
@@ -678,6 +749,7 @@ export default function App() {
           } catch (cause) {
             if (!active || activeTaskIdRef.current !== activeTask.taskId) return
             const detail = errorDetail(cause)
+            if (isSessionError(cause)) { endSession(detail); return }
             setStatus('success')
             showToast({ message: `任务已完成，结果已保存；暂时无法刷新画廊：${detail.message}`, code: detail.code, requestId: detail.requestId || completedResult.request_id || activeTask.requestId }, 'info')
           }
@@ -687,6 +759,7 @@ export default function App() {
           if (!active || controller.signal.aborted) return
           const error = cause as AppSdkError & { status?: number; statusCode?: number }
           const detail = errorDetail(cause)
+          if (isSessionError(cause)) { endSession(detail); return }
           if (detail.code === 'TASK_NOT_FOUND' || error.statusCode === 404 || error.status === 404) {
             if (activeTaskIdRef.current === activeTask.taskId) {
               saveActiveTask(null)
@@ -713,32 +786,15 @@ export default function App() {
     }
   }, [activeTask, sessionReady])
 
-  useEffect(() => {
-    if (!sessionReady || !pendingSubmission) return
-    if (!currentUserIdRef.current) {
-      setStatus('error')
-      showToast({ message: '有一条未确认的任务提交；读取当前账户身份后才能安全恢复，请重新登录后重试。', requestId: pendingSubmission.requestId }, 'error', true)
-      return
-    }
-    if (pendingSubmission.userId !== currentUserIdRef.current) {
-      savePendingSubmission(null)
-      showToast({ message: '已清除其他账户未确认的任务提交，请重新发起。' }, 'info')
-      return
-    }
-    if (activeTask?.requestId === pendingSubmission.requestId) {
-      savePendingSubmission(null)
-      return
-    }
-    void submitPendingGeneration(pendingSubmission, true)
-  }, [sessionReady, pendingSubmission, activeTask])
-
   async function cancelGeneration() {
     const current = activeTask
-    if (!current) return
+    if (!current || !sessionReady) return
+    const revision = sessionRevision.current
     setStatus('canceling')
     setTaskPlaceholder({ phase: 'canceling', message: '正在请求取消任务…' })
     try {
       const response = await requestTask(`/${encodeURIComponent(current.taskId)}/cancel`, { method: 'POST' })
+      if (revision !== sessionRevision.current || activeTaskIdRef.current !== current.taskId) return
       if (response.task.status === 'canceled') {
         saveActiveTask(null)
         setStatus('ready')
@@ -749,6 +805,8 @@ export default function App() {
       setTaskPlaceholder({ phase: 'running', message: '任务仍在执行，正在同步最新状态…' })
       showToast({ message: '任务已进入其他终态，正在同步最终结果。', requestId: current.requestId }, 'info', true)
     } catch (cause) {
+      if (revision !== sessionRevision.current || activeTaskIdRef.current !== current.taskId) return
+      if (isSessionError(cause)) { endSession(errorDetail(cause)); return }
       setStatus('tracking')
       setTaskPlaceholder({ phase: 'running', message: '暂时无法确认取消；仍在跟踪服务端任务…' })
       const detail = errorDetail(cause)
@@ -756,79 +814,149 @@ export default function App() {
     }
   }
 
-  async function generate() {
-    if (!selectedModel) { showError({ message: '请先选择一个文本模型。' }); setStatus('error'); return }
-    if (userName === '登录信息不可用' || userName === '读取中…') { showError({ message: '未获取到当前登录用户，请重新登录平台后再生成。' }); setStatus('error'); return }
-    if (activeTaskIdRef.current) return
-    const userId = currentUserIdRef.current
-    if (pendingSubmission && !userId) {
-      showError({ message: '无法确认当前账户，暂不能安全恢复上次未确认的任务提交。' })
-      setStatus('error')
+  function generate() {
+    if (!sessionReady || activeTaskIdRef.current || submissionInFlightRef.current) return
+    dismissToast()
+    const pending = pendingSubmissionRef.current
+    if (pending) {
+      void submitPendingGeneration(pending, true)
       return
     }
-    if (pendingSubmission && pendingSubmission.userId !== userId) savePendingSubmission(null)
-    const submission = pendingSubmission?.userId === userId
-      ? pendingSubmission
-      : (() => {
-          const requestId = newRequestId()
-          return {
-            requestId,
-            userId,
-            submission: generationTaskSubmission(
-              selectedModel,
-              models.find(item => modelId(item) === selectedModel)?.display_name || models.find(item => modelId(item) === selectedModel)?.name || selectedModel,
-              selectedReasoning || defaultReasoningLevel(models.find(item => modelId(item) === selectedModel)),
-              requestId,
-            ),
-          }
-        })()
-    if (userId) savePendingSubmission(submission)
-    dismissToast()
-    void submitPendingGeneration(submission, Boolean(pendingSubmission?.userId === userId))
+    if (!selectedModel || !currentUserIdRef.current) return
+    const requestId = newRequestId()
+    const selected = models.find(item => modelId(item) === selectedModel)
+    const submission = {
+      requestId,
+      userId: currentUserIdRef.current,
+      submission: generationTaskSubmission(selectedModel, selected?.display_name || selected?.name || selectedModel,
+        selectedReasoning || defaultReasoningLevel(selected), requestId),
+    }
+    savePendingSubmission(submission)
+    void submitPendingGeneration(submission)
   }
+
   async function loginPlatform() {
-    setLoggingIn(true); setStatus('loading'); setGallery([]); dismissToast()
-    try { await app.auth.login(); showToast({ message: '平台登录成功，正在刷新模型。' }, 'success'); setReload(value => value + 1) } catch (cause) { setStatus('error'); showError(cause) } finally { setLoggingIn(false) }
+    if (loggingIn) return
+    setLoggingIn(true)
+    dismissToast()
+    try {
+      await app.auth.login()
+      detachSession()
+      setReload(value => value + 1)
+    } catch (cause) {
+      setStatus('error')
+      showError(cause)
+    } finally {
+      setLoggingIn(false)
+    }
   }
-  const taskModelId = pendingSubmission?.submission.payload.model || selectedModel
-  const taskModelName = pendingSubmission?.submission.payload.model_name
+
+  const savedPayload = activeTask ? undefined : pendingSubmission?.submission.payload
+  const taskModelId = activeTask ? activeTask.model || '' : savedPayload?.model || selectedModel
+  const taskModelName = activeTask?.modelName || savedPayload?.model_name
     || models.find(item => modelId(item) === taskModelId)?.display_name
     || models.find(item => modelId(item) === taskModelId)?.name
     || taskModelId
   const taskRequestId = activeTask?.requestId || pendingSubmission?.requestId
+  const locked = Boolean(activeTask || pendingSubmission) || loggingIn || !sessionReady
+  const modelOptions = models.map(item => ({ value: modelId(item), label: item.display_name || item.name || modelId(item), description: modelId(item) }))
+  if (taskModelId && !modelOptions.some(item => item.value === taskModelId)) {
+    modelOptions.unshift({ value: taskModelId, label: taskModelName, description: taskModelId })
+  }
+  const effort = activeTask ? activeTask.reasoningEffort ?? '' : savedPayload?.reasoning_effort ?? selectedReasoning
+  const efforts = reasoningLevels(models.find(item => modelId(item) === taskModelId))
+  if (effort && !efforts.includes(effort)) efforts.push(effort)
+  const connecting = status === 'loading' || Boolean(sessionScope && (profileStatus === 'loading' || (modelStatus === 'loading' && !activeTask && !pendingSubmission)))
+  const busy = loggingIn || connecting || status === 'submitting' || status === 'canceling' || status === 'saving'
+  const action = !sessionScope ? 'session' : profileStatus === 'error' ? 'profile' : activeTask ? 'cancel'
+    : pendingSubmission ? 'confirm' : modelStatus === 'error' || !selectedModel ? 'models' : 'generate'
+  const actionLabels = {
+    session: needsLogin ? '登录平台' : '重新连接', profile: '重新读取账户', cancel: '取消任务', confirm: '继续确认原任务', models: '重新加载模型', generate: '生成动画',
+  }
+  const busyLabel = loggingIn ? '登录中' : status === 'submitting' ? '提交中' : status === 'canceling' ? '取消中' : status === 'saving' ? '载入结果中' : '连接中'
+  function runAction() {
+    if (busy) return
+    dismissToast()
+    switch (action) {
+      case 'session':
+        if (needsLogin) void loginPlatform()
+        else setReload(value => value + 1)
+        break
+      case 'profile': setProfileAttempt(value => value + 1); break
+      case 'models': setModelAttempt(value => value + 1); break
+      case 'cancel': void cancelGeneration(); break
+      default: generate()
+    }
+  }
+  const galleryBusy = galleryStatus === 'loading' && Boolean(sessionScope || status === 'loading')
+  function changePage(page: number) {
+    if (galleryReader.current && !galleryBusy) void loadGalleryPage(galleryReader.current, page)
+  }
   return <div className="app-shell">
     {toast && <div className={`toast toast-${toast.kind}`} role={toast.kind === 'error' ? 'alert' : 'status'} aria-live={toast.kind === 'error' ? 'assertive' : 'polite'}><div className="toast-icon">{toast.kind === 'error' ? <AlertCircle size={17}/> : toast.kind === 'success' ? <CheckCircle2 size={17}/> : <Info size={17}/>}</div><div className="toast-copy"><strong>{toast.message}</strong>{toast.requestId && <small>请求编号：{toast.requestId}</small>}{toast.code && <small>错误代码：{toast.code}</small>}</div>{canInteractiveLogin && toast.code && AUTH_ERROR_CODES.has(toast.code) && <button className="login-button" onClick={loginPlatform} disabled={loggingIn}>{loggingIn ? <><Loader2 size={15} className="spin"/>授权中</> : '登录平台'}</button>}<button className="toast-close" onClick={dismissToast} aria-label="关闭提示"><X size={15}/></button></div>}
     <header className="topbar"><div className="brand"><span className="brand-mark"><Feather size={20}/></span><div><strong>Pelican Probe</strong><small>LLM-GATEWAY OBSERVER</small></div></div><div className="account-chip" title="当前登录平台账户"><span className="account-avatar">{userName.slice(0, 1).toUpperCase()}</span><span className="account-chip-copy"><strong>{userName}</strong><small>{userEmail || '当前平台账户'}</small></span></div></header>
     <main className="main">
-      <section className="intro"><div><span className="eyebrow">PELICAN / HTML / SVG</span><h1>生成结果</h1></div></section>
+      <section className="intro">
+        <div>
+          <span className="eyebrow">PELICAN / HTML / SVG</span>
+          <h1>鹈鹕骑车动画测试</h1>
+          <p>所有模型使用同一道题目，生成的动画会进入共享画廊，供所有用户查看。</p>
+        </div>
+      </section>
       <section className="control-panel compact-control">
         <div className="control-row">
-          <label className="model-select"><span>选择模型</span><AppSelect value={selectedModel} options={models.map(item => ({ value: modelId(item), label: item.display_name || item.name || modelId(item), description: modelId(item) }))} onChange={value => { const next = models.find(item => modelId(item) === value); setSelectedModel(value); setSelectedReasoning(defaultReasoningLevel(next)); dismissToast() }} disabled={!models.length || ['submitting', 'tracking', 'canceling', 'saving', 'loading'].includes(status) || loggingIn} placeholder={status === 'loading' ? '正在读取模型…' : models.length ? '请选择文本模型' : '暂无可用模型'} ariaLabel="选择模型" /></label>
-          {reasoningLevels(models.find(item => modelId(item) === selectedModel)).length > 0 && <label className="model-select model-strength"><span>思考强度</span><AppSelect value={selectedReasoning} options={reasoningLevels(models.find(item => modelId(item) === selectedModel)).map(level => ({ value: level, label: reasoningLabel(level), description: level }))} onChange={value => { setSelectedReasoning(value); dismissToast() }} disabled={['submitting', 'tracking', 'canceling', 'saving', 'loading'].includes(status) || loggingIn} placeholder="选择思考强度" ariaLabel="思考强度" /></label>}
-          <button className={`generate-button ${status === 'error' ? 'retry' : ''} ${activeTask ? 'cancel' : ''}`} onClick={activeTask ? cancelGeneration : status === 'error' && !selectedModel ? () => setReload(value => value + 1) : generate} disabled={status === 'loading' || status === 'submitting' || status === 'canceling' || status === 'saving' || loggingIn || (!activeTask && status !== 'error' && !selectedModel)} title={activeTask ? '请求 Gateway 取消当前任务' : selectedModel ? `使用 ${selectedModel} 生成` : '请选择模型'}>
-            {status === 'loading' ? <><Loader2 size={17} className="spin"/>连接中</> : status === 'submitting' ? <><Loader2 size={17} className="spin"/>提交中</> : activeTask ? <><X size={17}/>取消任务</> : status === 'saving' ? <><Loader2 size={17} className="spin"/>保存中</> : status === 'error' && !selectedModel ? <><RefreshCw size={17}/>重试连接</> : <><Send size={17}/>生成动画</>}
+          <label className="model-select"><span>选择模型</span>
+            <AppSelect value={taskModelId} options={modelOptions} onChange={value => {
+              const next = models.find(item => modelId(item) === value)
+              setSelectedModel(value)
+              setSelectedReasoning(defaultReasoningLevel(next))
+              dismissToast()
+            }} disabled={locked || modelStatus !== 'ready'} placeholder={activeTask && !taskModelId ? '原任务未记录模型' : modelStatus === 'loading' && sessionScope ? '正在读取模型…' : '暂无可用模型'} ariaLabel="选择模型" />
+          </label>
+          {efforts.length > 0 && <label className="model-select model-strength"><span>思考强度</span>
+            <AppSelect value={effort} options={efforts.map(level => ({ value: level, label: reasoningLabel(level), description: level }))}
+              onChange={value => { setSelectedReasoning(value); dismissToast() }} disabled={locked} placeholder="默认" ariaLabel="思考强度" />
+          </label>}
+          <button className={`generate-button ${activeTask ? 'cancel' : ''}`} onClick={runAction} disabled={busy}
+            aria-busy={busy} title={action === 'confirm' ? `确认 ${taskModelName} 的原任务，沿用请求编号 ${taskRequestId}` : actionLabels[action]}>
+            {busy ? <Loader2 size={17} className="spin"/> : activeTask ? <X size={17}/> : action === 'generate' ? <Send size={17}/> : <RefreshCw size={17}/>}
+            {busy ? busyLabel : actionLabels[action]}
           </button>
         </div>
       </section>
-      <section className="gallery-section"><div className="gallery-heading"><div><span className="eyebrow">HTML / SVG</span><h2>生成结果</h2></div><span className="gallery-count">{gallery.length} 条</span></div>{gallery.length || taskPlaceholder ? <div className="gallery-grid">
-        {taskPlaceholder && <GalleryTaskPlaceholder task={taskPlaceholder} requestId={taskRequestId} model={taskModelName} />}
-        {gallery.map(item => {
-        const preview = previewDocument(item.html || item.raw)
-        return <article className="gallery-card" key={item.id}>
-          <div className="gallery-preview">
-            {preview ? <iframe
-              title={`${item.model} SVG 动画预览`}
-              srcDoc={preview}
-              sandbox=""
-              referrerPolicy="no-referrer"
-              loading="lazy"
-            /> : <div className="gallery-preview-empty"><Sparkles size={20}/><span>模型未返回可预览的 HTML / SVG</span></div>}
+      <section className="gallery-section" aria-busy={galleryBusy}>
+        <div className="gallery-heading">
+          <div><span className="eyebrow">HTML / SVG</span><h2>共享画廊</h2></div>
+          <div className="gallery-controls">
+            {!!gallery.length && <span className="gallery-count">本页 {gallery.length} 条</span>}
+            <button type="button" disabled={!sessionScope || galleryBusy} onClick={() => {
+              dismissToast()
+              if (galleryStatus === 'error') changePage(galleryTarget.current)
+              else {
+                latestResult.current = null
+                setGalleryAttempt(value => value + 1)
+              }
+            }} aria-label={galleryStatus === 'error' ? '重试加载画廊' : '刷新画廊'}>
+              <RefreshCw size={15} className={galleryBusy ? 'spin' : ''}/>{galleryStatus === 'error' ? '重试' : '刷新'}
+            </button>
           </div>
-          <div className="gallery-meta"><strong>模型：{item.model}</strong><span>用户：{item.userName}</span><span>强度：{item.reasoningEffort ? `${reasoningLabel(item.reasoningEffort)}（${item.reasoningEffort}）` : '默认'}</span><time>{formatDate(item.generatedAt)}</time></div>
-          <div className="gallery-actions"><span className="request-id" title={item.requestId || 'Request ID'}>Request ID：{item.requestId || '-'}</span></div>
-        </article>
-      })}</div> : <div className="gallery-empty"><Sparkles size={22}/><span>点击“生成动画”，生成结果会直接显示在这里</span></div>}</section>
-      <footer><CheckCircle2 size={14}/> 模型生成由服务端任务执行；完成后结果会保存到共享画廊。<span className="runtime-mode">执行位置：Gateway → Runtime Host</span></footer>
+        </div>
+        {gallery.length || taskPlaceholder ? <div className="gallery-grid">
+          {taskPlaceholder && <GalleryTaskPlaceholder task={taskPlaceholder} requestId={taskRequestId} model={taskModelName} />}
+          {gallery.map(item => <GalleryCard key={item.id} item={item} />)}
+        </div> : <div className="gallery-empty">
+          {galleryBusy ? <Loader2 className="spin" size={22} aria-label="载入画廊"/> : <>
+            <Sparkles size={22}/>
+            <span>{!sessionScope ? '登录后查看共享画廊' : galleryStatus === 'error' ? '画廊暂时无法加载' : '还没有作品，生成第一段动画吧'}</span>
+          </>}
+        </div>}
+        {(galleryPage > 0 || galleryMore) && <nav aria-label="画廊分页" className="gallery-pagination">
+          <button type="button" disabled={galleryBusy || galleryPage === 0} onClick={() => changePage(galleryPage - 1)}>上一页</button>
+          <span aria-live="polite">第 {galleryPage + 1} 页</span>
+          <button type="button" disabled={galleryBusy || !galleryMore} onClick={() => changePage(galleryPage + 1)}>下一页</button>
+        </nav>}
+      </section>
+      <footer><CheckCircle2 size={14}/> 任务在服务端执行，关闭页面后仍可继续。<span className="runtime-mode">Gateway → Runtime Host</span></footer>
     </main>
   </div>
 }

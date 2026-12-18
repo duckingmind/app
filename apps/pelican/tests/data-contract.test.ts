@@ -7,6 +7,7 @@ import {
   generationTaskSubmission,
   readPendingGenerationSubmission,
   readStoredGenerationTask,
+  restoreGenerationTracking,
   writePendingGenerationSubmission,
   writeStoredGenerationTask,
   GENERATION_TASK_NAME,
@@ -90,4 +91,41 @@ test('pending task recovery rejects malformed or mismatched idempotency data', (
     removeItem: () => {},
   }
   assert.equal(readPendingGenerationSubmission(storage, 'pending'), null)
+})
+
+test('task keys partition two accounts, migrate legacy entries only for their owner and preserve pending parameters', () => {
+  const entries = new Map<string, string>()
+  const storage = {
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: (key: string, value: string) => { entries.set(key, value) },
+    removeItem: (key: string) => { entries.delete(key) },
+  }
+  const legacy = generationTaskStorageKeys('pelican', '0.3.8')
+  const pending = { requestId: 'r', userId: 'one', submission: generationTaskSubmission('a', 'First', 'high', 'r') }
+  const active = { requestId: 'r2', userId: 'two', taskId: 't2', model: 'b', modelName: 'Second', reasoningEffort: 'low' }
+  writePendingGenerationSubmission(storage, legacy.pendingSubmission, pending)
+  writeStoredGenerationTask(storage, legacy.activeTask, active)
+  const second = restoreGenerationTracking(storage, 'pelican', '0.3.8', 'scope-b', 'two')
+  assert.deepEqual(second.activeTask, active)
+  assert.equal(second.pendingSubmission, null)
+  assert.equal(entries.has(legacy.pendingSubmission), true)
+  const first = restoreGenerationTracking(storage, 'pelican', '0.3.8', 'scope-a', 'one')
+  assert.equal(first.activeTask, null)
+  assert.deepEqual(first.pendingSubmission, pending)
+  assert.notEqual(first.keys.pendingSubmission, second.keys.pendingSubmission)
+  assert.equal(entries.has(legacy.pendingSubmission), false)
+  assert.deepEqual(readStoredGenerationTask(storage, second.keys.activeTask), active)
+  assert.deepEqual(restoreGenerationTracking(storage, 'pelican', '0.3.8', 'scope-a', 'one'), first)
+})
+
+test('a missing profile or failed scoped write leaves the legacy task recoverable', () => {
+  const key = generationTaskStorageKeys('pelican', '0.3.8').activeTask
+  const task = { taskId: 't1', requestId: 'r1', userId: 'one' }
+  const storage = {
+    getItem: (name: string) => name === key ? JSON.stringify(task) : null,
+    setItem: () => { throw new Error('out of space') },
+    removeItem: () => { assert.fail('must retain original') },
+  }
+  assert.equal(restoreGenerationTracking(storage, 'pelican', '0.3.8', 'scope-a', '').activeTask, null)
+  assert.deepEqual(restoreGenerationTracking(storage, 'pelican', '0.3.8', 'scope-a', 'one').activeTask, task)
 })

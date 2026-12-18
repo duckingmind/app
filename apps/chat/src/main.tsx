@@ -5,7 +5,14 @@ import appManifest from '../manifest.json'
 import { registerChatAgent } from './chatAgent'
 import { conversationForMode, conversationKind, conversationMatchesMode, creativeTaskSummaries, messageMatchesMode, sortConversations } from './conversations'
 import { createConversationRunRegistry, type ConversationRunPhase } from './conversationRuns'
+import {
+  conversationSnapshot, createConversation, makeId, normalizeConversations, normalizeStoredDrafts, now,
+  restoreDraftConversations, storedDraftSnapshot, titleFor, DEFAULT_VOICE_PREVIEW, MAX_CHAT_ATTACHMENTS,
+  MAX_CREATIVE_REFERENCES, MAX_MESSAGE_LENGTH, type ChatMessage, type Conversation, type ConversationDraft,
+  type DraftReference, type StoredConversationDraft,
+} from './chatHistory'
 import { createLocalChatPersistence } from './chatPersistence'
+import { createModelCatalogLoader, initialCatalogs } from './modelCatalogs'
 import { deliverMediaAssets } from './mediaDelivery'
 import { singleFlight } from './singleFlight'
 import ParameterPopover from './ParameterPopover'
@@ -24,8 +31,9 @@ import {
   updateImageSettings,
   mediaSubmissionHeaders,
   modelDurationOptions,
+  selectedOption,
+  videoSelection,
   modelValues,
-  modelsForMode,
   preferredModel,
   taskContentType,
   taskCancelPath,
@@ -43,52 +51,6 @@ import './styles.css'
 
 type ModelItem = CreativeModel
 
-type MessageRole = 'user' | 'assistant'
-type MessageState = 'complete' | 'streaming' | 'error' | 'stopped'
-
-type ChatMessage = {
-  id: string
-  role: MessageRole
-  content: string
-  createdAt: string
-  state: MessageState
-  error?: string
-  requestId?: string
-  mode?: CreativeMode
-  previewText?: string
-  voiceId?: string
-  media?: CreativeAsset[]
-  taskId?: string
-  idempotencyKey?: string
-  attachmentNames?: string[]
-  attachmentAssetIds?: string[]
-  /** Ephemeral Responses input; signed URLs are stripped before persistence. */
-  requestContent?: unknown
-}
-
-type Conversation = {
-  id: string
-  title: string
-  model?: string
-  messages: ChatMessage[]
-  createdAt: string
-  updatedAt: string
-  mode?: CreativeMode
-}
-
-type DraftReference = {
-  id: string
-  file: File
-  preview: string
-  assetId?: string
-  url?: string
-  contentType?: string
-  uploadState?: 'restoring' | 'uploading' | 'ready' | 'error'
-  uploadError?: string
-}
-type ConversationDraft = { input: string; references: DraftReference[]; previewText?: string }
-type StoredDraftReference = { id: string; name: string; assetId: string; contentType?: string }
-type StoredConversationDraft = { input: string; references: StoredDraftReference[]; previewText?: string }
 type CreativeRetryRequest = {
   conversationId: string
   mode: Exclude<CreativeMode, 'chat'>
@@ -111,13 +73,14 @@ type StatusKind = 'loading' | 'ready' | 'working' | 'error'
 
 type ChatToast = {
   detail: ErrorDetail
-  action?: 'login' | 'retry' | 'none'
+  action?: 'login' | 'retry' | 'export' | 'none'
 }
 
 const electronHost = typeof window !== 'undefined' && Boolean((window as Window & { proxyApp?: unknown }).proxyApp)
 const appSession = !import.meta.env.DEV && !electronHost ? readAppSessionFromStorage(appManifest.id) : undefined
 const app = createAppClient(appManifest.id, {
-  runtime: import.meta.env.DEV ? 'local' : electronHost ? 'electron' : 'direct',
+  runtime: electronHost ? 'electron' : import.meta.env.DEV ? 'local' : 'direct',
+  appVersion: appManifest.version,
   ...(appSession ? { appSession } : {}),
   localDevelopment: import.meta.env.DEV,
   localAppVersion: appManifest.version,
@@ -125,8 +88,9 @@ const app = createAppClient(appManifest.id, {
     ? { portalURL: import.meta.env.VITE_PROXY_PORTAL_URL }
     : {}),
 })
+let currentAccountScope = ''
 function appApiGet<T = unknown>(path: string) {
-  const accountScope = app.session()?.account_scope || 'unauthenticated'
+  const accountScope = app.session()?.account_scope || currentAccountScope || 'unauthenticated'
   return singleFlight(`chat:api:get:${accountScope}:${path}`, () => app.api.request<T>(path))
 }
 
@@ -137,21 +101,18 @@ function createChatSession() {
 }
 
 const referenceAssetApi = { request: appApiGet }
+function chatStorage() {
+  try { return window.localStorage } catch { return null }
+}
 const CONVERSATIONS_KEY = 'chat:conversations'
 const DRAFTS_KEY = 'chat:drafts'
-const MAX_CONVERSATIONS = 20
-const MAX_MESSAGES = 80
-const MAX_MESSAGE_LENGTH = 24000
-const MAX_STORAGE_CONTENT_LENGTH = 18000
-const MAX_LOCAL_CONVERSATION_CHARS = 1_000_000
-const MAX_LOCAL_DRAFT_CHARS = 500_000
-const MAX_CREATIVE_REFERENCES = 4
-const MAX_CHAT_ATTACHMENTS = 16
+const HISTORY_PAGE_SIZE = 20
+const MAX_CONTEXT_MESSAGES = 80
+const fixedVideoRatioMessage = 'MiniMax H3 已取消自适应画幅，请在视频参数中选择固定比例。'
 const MAX_IMAGE_EDIT_REQUEST_BYTES = 96 * 1024 * 1024
 const MEDIA_POLL_INTERVAL_MS = 1800
 const MEDIA_POLL_ATTEMPTS = 100
 const MAX_AUTO_RECOVERY_TASKS = 3
-const MAX_STORED_DRAFTS = 40
 let activeAgentCleanup: (() => void) | null = null
 
 if (import.meta.hot) {
@@ -223,27 +184,10 @@ function supportsReferenceImages(model: ModelItem | undefined, mode: 'image' | '
   return [referenceValue, inputValue].some((value) => Number.isInteger(Number(value)) && Number(value) > 0)
 }
 
-function selectedOption(value: string, options: string[], model: ModelItem | undefined, fallbackKey: string) {
-  if (options.includes(value)) return value
-  const defaults = model?.default_parameters || model?.platform_capabilities?.default_parameters as Record<string, unknown> | undefined
-  const fallback = defaults?.[fallbackKey]
-  if ((typeof fallback === 'string' || typeof fallback === 'number') && options.includes(String(fallback))) return String(fallback)
-  return options[0] || ''
-}
-
 function videoResolutionLabel(value: string) {
   const normalized = value.trim()
   const match = normalized.match(/^(\d+)\s*([pPkK])$/)
   return match ? `${match[1]}${match[2].toUpperCase()}` : normalized
-}
-
-function makeId(prefix = 'chat') {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
-}
-
-function now() {
-  return new Date().toISOString()
 }
 
 function modelId(item: ModelItem) {
@@ -254,226 +198,9 @@ function modelType(item: ModelItem) {
   return String(item.type || item.model_type || item.modality || '').trim().toLowerCase()
 }
 
-function getModels(payload: unknown): ModelItem[] {
-  if (Array.isArray(payload)) return payload as ModelItem[]
-  if (!payload || typeof payload !== 'object') return []
-  const record = payload as Record<string, unknown>
-  if (Array.isArray(record.data)) return record.data as ModelItem[]
-  if (Array.isArray(record.items)) return record.items as ModelItem[]
-  if (record.data && typeof record.data === 'object') {
-    const data = record.data as Record<string, unknown>
-    if (Array.isArray(data.data)) return data.data as ModelItem[]
-    if (Array.isArray(data.items)) return data.items as ModelItem[]
-  }
-  return []
-}
-
-function isTextModel(item: ModelItem) {
-  const type = modelType(item)
-  if (type === 'text' || type === 'llm' || type === 'language' || type === 'chat') return true
-  if (type === 'image' || type === 'video' || type === 'audio' || type === 'music') return false
-  const id = modelId(item).toLowerCase()
-  return Boolean(id) && !/(image|video|audio|music|embedding|tts|whisper|vision)/.test(id)
-}
-
-function normalizeModels(payload: unknown) {
-  const seen = new Set<string>()
-  return getModels(payload).filter((item) => {
-    const id = modelId(item)
-    if (!id || !isTextModel(item) || seen.has(id)) return false
-    seen.add(id)
-    return true
-  })
-}
-
 function modelName(item: ModelItem) {
   const id = modelId(item)
   return item.name && item.name !== id ? item.name : id
-}
-
-function titleFor(content: string) {
-  const title = content.replace(/\s+/g, ' ').trim()
-  return title.length > 28 ? `${title.slice(0, 28)}...` : title || '新对话'
-}
-
-function createConversation(model?: string, mode: CreativeMode = 'chat'): Conversation {
-  const timestamp = now()
-  return { id: makeId('conversation'), title: '新对话', model, mode, messages: [], createdAt: timestamp, updatedAt: timestamp }
-}
-
-function fitStorageSnapshot(value: Conversation[]) {
-  const snapshot = value.map((conversation) => ({
-    ...conversation,
-    messages: conversation.messages.map((message) => ({
-      ...message,
-      requestContent: undefined,
-      content: message.content.slice(0, MAX_STORAGE_CONTENT_LENGTH),
-      attachmentNames: message.attachmentNames?.slice(0, message.mode === 'chat' ? MAX_CHAT_ATTACHMENTS : MAX_CREATIVE_REFERENCES),
-      attachmentAssetIds: message.attachmentAssetIds?.slice(0, message.mode === 'chat' ? MAX_CHAT_ATTACHMENTS : MAX_CREATIVE_REFERENCES),
-      // Base64 is useful for the immediate preview but can exceed the app's
-      // per-value storage limit. Keep durable asset identities instead.
-      media: message.media?.map((asset) => ({
-        ...asset,
-        // Signed delivery URLs expire; the stable platform asset ID is enough
-        // to refresh them when this conversation is opened again.
-        url: asset.assetId || asset.url.startsWith('data:') || asset.url.startsWith('blob:') ? '' : asset.url,
-      })),
-    })),
-  }))
-  // Keep local history within a conservative share of the browser's per-origin
-  // storage quota, pruning the oldest messages first when needed.
-  while (snapshot.length && JSON.stringify(snapshot).length > MAX_LOCAL_CONVERSATION_CHARS) {
-    const oldest = snapshot[snapshot.length - 1]
-    if (oldest.messages.length > 1) oldest.messages.shift()
-    else snapshot.pop()
-  }
-  return snapshot
-}
-
-function normalizeMessage(value: unknown): ChatMessage | null {
-  if (!value || typeof value !== 'object') return null
-  const record = value as Record<string, unknown>
-  const role = record.role === 'user' || record.role === 'assistant' ? record.role : null
-  const content = typeof record.content === 'string' ? record.content.slice(0, MAX_STORAGE_CONTENT_LENGTH) : ''
-  const rawTaskId = typeof record.taskId === 'string' ? record.taskId : undefined
-  const rawIdempotencyKey = typeof record.idempotencyKey === 'string' ? record.idempotencyKey : undefined
-  const rawMode = record.mode === 'image' || record.mode === 'video' || record.mode === 'music' || record.mode === 'voice' || record.mode === 'chat' ? record.mode : undefined
-  const media = Array.isArray(record.media) ? record.media.flatMap((entry) => {
-    if (!entry || typeof entry !== 'object') return []
-    const item = entry as Record<string, unknown>
-    const type = item.type === 'image' || item.type === 'video' || item.type === 'audio' ? item.type : null
-    if (!type) return []
-    return [{
-      id: typeof item.id === 'string' ? item.id : makeId('asset'),
-      type,
-      url: typeof item.url === 'string' ? item.url.slice(0, 4096) : '',
-      assetId: typeof item.assetId === 'string' ? item.assetId : undefined,
-      contentType: typeof item.contentType === 'string' ? item.contentType : undefined,
-      name: typeof item.name === 'string' ? item.name : undefined,
-    } satisfies CreativeAsset]
-  }).slice(0, 12) : undefined
-  if (!role || (!content && record.state !== 'streaming' && !media?.length && !rawTaskId && !rawIdempotencyKey)) return null
-  const state = record.state === 'error' || record.state === 'stopped' || record.state === 'streaming' ? record.state : 'complete'
-  const attachmentLimit = rawMode === 'chat' ? MAX_CHAT_ATTACHMENTS : MAX_CREATIVE_REFERENCES
-  return {
-    id: typeof record.id === 'string' && record.id ? record.id : makeId('message'),
-    role,
-    content,
-    createdAt: typeof record.createdAt === 'string' ? record.createdAt : now(),
-    state: state === 'streaming' && !rawTaskId && !rawIdempotencyKey ? 'stopped' : state,
-    error: typeof record.error === 'string' ? record.error : undefined,
-    requestId: typeof record.requestId === 'string' ? record.requestId : undefined,
-    mode: rawMode,
-    previewText: typeof record.previewText === 'string' ? record.previewText.slice(0, 500) : undefined,
-    voiceId: typeof record.voiceId === 'string' ? record.voiceId.slice(0, 256) : undefined,
-    media,
-    taskId: rawTaskId,
-    idempotencyKey: rawIdempotencyKey,
-    attachmentNames: Array.isArray(record.attachmentNames) ? record.attachmentNames.filter((item): item is string => typeof item === 'string').slice(0, attachmentLimit) : undefined,
-    attachmentAssetIds: Array.isArray(record.attachmentAssetIds) ? record.attachmentAssetIds.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).slice(0, attachmentLimit) : undefined,
-  }
-}
-
-function normalizeConversation(value: unknown): Conversation | null {
-  if (!value || typeof value !== 'object') return null
-  const record = value as Record<string, unknown>
-  const rawMessages = Array.isArray(record.messages) ? record.messages : []
-  const messages = rawMessages.map(normalizeMessage).filter((item): item is ChatMessage => Boolean(item)).slice(-MAX_MESSAGES)
-  return {
-    id: typeof record.id === 'string' && record.id ? record.id : makeId('conversation'),
-    title: typeof record.title === 'string' && record.title ? record.title : titleFor(messages.find((item) => item.role === 'user')?.content || ''),
-    model: typeof record.model === 'string' ? record.model : undefined,
-    mode: record.mode === 'image' || record.mode === 'video' || record.mode === 'music' || record.mode === 'voice' || record.mode === 'chat' ? record.mode : 'chat',
-    messages,
-    createdAt: typeof record.createdAt === 'string' ? record.createdAt : now(),
-    updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : now(),
-  }
-}
-
-function normalizeConversations(value: unknown) {
-  if (!Array.isArray(value)) return []
-  const seen = new Set<string>()
-  const normalized = value.map(normalizeConversation).filter((item): item is Conversation => {
-    if (!item || seen.has(item.id)) return false
-    seen.add(item.id)
-    return true
-  })
-  return sortConversations(normalized, MAX_CONVERSATIONS)
-}
-
-function normalizeStoredDrafts(value: unknown): Record<string, Record<CreativeMode, StoredConversationDraft>> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
-  const result: Record<string, Record<CreativeMode, StoredConversationDraft>> = {}
-  for (const [key, raw] of Object.entries(value as Record<string, unknown>).slice(-MAX_STORED_DRAFTS)) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
-    const modeDrafts = {} as Record<CreativeMode, StoredConversationDraft>
-    for (const mode of ['chat', 'image', 'video', 'music', 'voice'] as CreativeMode[]) {
-      const candidate = (raw as Record<string, unknown>)[mode]
-      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue
-      const record = candidate as Record<string, unknown>
-      const references = Array.isArray(record.references)
-        ? record.references.flatMap((reference) => {
-          if (!reference || typeof reference !== 'object') return []
-          const item = reference as Record<string, unknown>
-          const assetId = typeof item.assetId === 'string' ? item.assetId.trim() : ''
-          if (!assetId) return []
-          return [{
-            id: typeof item.id === 'string' && item.id ? item.id : makeId('reference'),
-            name: typeof item.name === 'string' && item.name ? item.name : 'reference-image.png',
-            assetId,
-            ...(typeof item.contentType === 'string' && item.contentType ? { contentType: item.contentType } : {}),
-          } satisfies StoredDraftReference]
-        }).slice(0, mode === 'chat' ? MAX_CHAT_ATTACHMENTS : MAX_CREATIVE_REFERENCES)
-        : []
-      const input = typeof record.input === 'string' ? record.input.slice(0, MAX_MESSAGE_LENGTH) : ''
-      const previewText = typeof record.previewText === 'string' ? record.previewText.slice(0, 500) : undefined
-      if (!input && !references.length && !previewText) continue
-      modeDrafts[mode] = { input, references, ...(previewText ? { previewText } : {}) }
-    }
-    if (Object.keys(modeDrafts).length) result[key] = modeDrafts
-  }
-  return result
-}
-
-function storedDraftSnapshot(value: Record<string, ConversationDraft>): Record<string, Record<string, StoredConversationDraft>> {
-  const snapshot: Record<string, Record<string, StoredConversationDraft>> = {}
-  for (const [key, draft] of Object.entries(value).slice(-MAX_STORED_DRAFTS)) {
-    const separator = key.lastIndexOf(':')
-    if (separator <= 0) continue
-    const conversationId = key.slice(0, separator)
-    const mode = key.slice(separator + 1) as CreativeMode
-    if (!['chat', 'image', 'video', 'music', 'voice'].includes(mode)) continue
-    const references = draft.references
-      .filter((reference): reference is DraftReference & { assetId: string } => Boolean(reference.assetId))
-      .slice(0, mode === 'chat' ? MAX_CHAT_ATTACHMENTS : MAX_CREATIVE_REFERENCES)
-      .map((reference) => ({
-        id: reference.id,
-        name: reference.file.name || 'reference-image.png',
-        assetId: reference.assetId,
-        ...(reference.contentType ? { contentType: reference.contentType } : {}),
-      }))
-    if (!draft.input.trim() && !references.length && !draft.previewText?.trim()) continue
-    if (!snapshot[conversationId]) snapshot[conversationId] = {}
-    snapshot[conversationId][mode] = { input: draft.input.slice(0, MAX_MESSAGE_LENGTH), references, ...(draft.previewText ? { previewText: draft.previewText.slice(0, 500) } : {}) }
-  }
-  return snapshot
-}
-
-function fitStoredDraftSnapshot(value: Record<string, ConversationDraft>) {
-  const snapshot = storedDraftSnapshot(value)
-  let serialized = JSON.stringify(snapshot)
-  while (Object.keys(snapshot).length && serialized.length > MAX_LOCAL_DRAFT_CHARS) {
-    const oldestConversation = Object.keys(snapshot)[0]
-    const oldestMode = Object.keys(snapshot[oldestConversation])[0]
-    if (!oldestMode) {
-      delete snapshot[oldestConversation]
-    } else {
-      delete snapshot[oldestConversation][oldestMode]
-      if (!Object.keys(snapshot[oldestConversation]).length) delete snapshot[oldestConversation]
-    }
-    serialized = JSON.stringify(snapshot)
-  }
-  return snapshot
 }
 
 function errorDetail(error: unknown): ErrorDetail {
@@ -490,23 +217,14 @@ function errorDetail(error: unknown): ErrorDetail {
   }
 }
 
-function isLocalRuntime() {
-  if (typeof window === 'undefined') return false
-  return ['localhost', '127.0.0.1', '[::1]', '::1'].includes(window.location.hostname)
-}
-
 function platformErrorDetail(error: unknown): ErrorDetail {
   const detail = errorDetail(error)
-  if (!isLocalRuntime()) return detail
-  if (detail.code === 'APP_LOGIN_POPUP_BLOCKED' || detail.code === 'APP_LOGIN_REQUIRED') {
-    return {
-      ...detail,
-      code: 'APP_LOGIN_REQUIRED',
-      message: app.auth.loginMode === 'app'
-        ? '请完成桌面宿主授权后重试。'
-        : '本地应用会话由 proxy-app dev 在启动时交接，请重新启动开发服务。',
-    }
+  if (detail.code === 'APP_LOGIN_POPUP_BLOCKED') return { ...detail, message: '请允许此页面打开登录窗口，然后重试。' }
+  if (detail.code === 'APP_LOGIN_CANCELLED') return { ...detail, message: '登录已取消，随时可以重新登录。' }
+  if (requiresOAuthAuthorization(detail)) {
+    return { ...detail, message: electronHost ? '请登录桌面端后继续使用。' : '登录平台后即可使用模型并恢复此账户的本地会话。' }
   }
+  if (!import.meta.env.DEV || electronHost) return detail
   if (detail.code === 'APP_APP_REGISTRATION_FAILED') {
     return {
       ...detail,
@@ -538,6 +256,12 @@ function platformErrorDetail(error: unknown): ErrorDetail {
 
 const OAUTH_ERROR_CODES = new Set([
   'APP_LOGIN_REQUIRED',
+  'APP_LOGIN_CANCELLED',
+  'APP_SESSION_UNAVAILABLE',
+  'APP_SESSION_EXPIRED',
+  'APP_SESSION_AUTH_REQUIRED',
+  'APP_SESSION_REVOKED',
+  'DEVICE_TOKEN_INVALID',
   'APP_LOGIN_POPUP_BLOCKED',
   'APP_LOGIN_TIMEOUT',
   'APP_LOGIN_FAILED',
@@ -554,11 +278,13 @@ const APP_SETUP_ERROR_CODES = new Set([
 ])
 
 function requiresOAuthAuthorization(detail: ErrorDetail | null) {
-  return app.auth.loginMode === 'app' && Boolean(detail?.code && OAUTH_ERROR_CODES.has(detail.code))
+  if (!canStartInteractiveLogin()) return false
+  if (!electronHost && !import.meta.env.DEV && detail?.code === 'APP_ACCOUNT_SCOPE_UNAVAILABLE') return true
+  return Boolean(detail?.code && OAUTH_ERROR_CODES.has(detail.code))
 }
 
 function canStartInteractiveLogin() {
-  return app.auth.loginMode === 'app'
+  return app.auth.loginMode === 'app' || (!import.meta.env.DEV && !electronHost)
 }
 
 function requiresAppSetup(detail: ErrorDetail | null) {
@@ -566,8 +292,9 @@ function requiresAppSetup(detail: ErrorDetail | null) {
 }
 
 function errorTitle(detail: ErrorDetail) {
+  if (detail.code === 'LOCAL_STORAGE_WRITE_FAILED') return '本地保存已暂停'
   if (detail.code === 'NO_TEXT_MODELS') return '平台已连接，但没有可用模型'
-  if (requiresOAuthAuthorization(detail)) return '需要 OAuth 授权'
+  if (requiresOAuthAuthorization(detail)) return '登录后继续创作'
   if (detail.code === 'APP_LOGIN_NOT_ALLOWED') return canStartInteractiveLogin() ? '当前账户无权开发此应用' : '应用会话不可用'
   if (requiresAppSetup(detail)) return '应用接入未完成'
   if (detail.code === 'LOCAL_PROXY_NOT_CONFIGURED') return '本地开发代理未启动'
@@ -576,7 +303,7 @@ function errorTitle(detail: ErrorDetail) {
 }
 
 function errorActionLabel(detail: ErrorDetail) {
-  if (requiresOAuthAuthorization(detail)) return 'OAuth 授权'
+  if (requiresOAuthAuthorization(detail)) return '登录平台'
   if (detail.code === 'APP_LOGIN_NOT_ALLOWED') return canStartInteractiveLogin() ? '重新登录' : '重新打开应用'
   if (requiresAppSetup(detail)) return '重新检查'
   if (detail.code === 'NO_TEXT_MODELS') return '重新检查'
@@ -706,9 +433,23 @@ function MessageAttachment({
 }
 
 function App() {
-  const [models, setModels] = React.useState<ModelItem[]>([])
+  // A reconnected account gets fresh refs as well as fresh React state. Late
+  // uploads and stream callbacks cannot reach the next workspace's storage.
+  const [attempt, setAttempt] = React.useState(0)
+  return <ChatWorkspace key={attempt} reconnect={() => setAttempt(value => value + 1)} />
+}
+
+function ChatWorkspace({ reconnect }: { reconnect: () => void }) {
+  const [catalogs, setCatalogs] = React.useState(initialCatalogs)
+  const catalogLoaderRef = React.useRef<ReturnType<typeof createModelCatalogLoader> | null>(null)
+  const models = catalogs.chat.status === 'ready' ? catalogs.chat.models : []
+  const creativeModels = {
+    image: catalogs.image.status === 'ready' ? catalogs.image.models : [],
+    video: catalogs.video.status === 'ready' ? catalogs.video.models : [],
+    music: catalogs.music.status === 'ready' ? catalogs.music.models : [],
+    voice: catalogs.voice.status === 'ready' ? catalogs.voice.models : [],
+  }
   const [selectedModel, setSelectedModel] = React.useState('')
-  const [creativeModels, setCreativeModels] = React.useState<Record<'image' | 'video' | 'music' | 'voice', ModelItem[]>>({ image: [], video: [], music: [], voice: [] })
   const [selectedCreativeModels, setSelectedCreativeModels] = React.useState<Record<'image' | 'video' | 'music' | 'voice', string>>({ image: '', video: '', music: '', voice: '' })
   const [conversations, setConversations] = React.useState<Conversation[]>([])
   const [activeId, setActiveId] = React.useState('')
@@ -723,7 +464,7 @@ function App() {
   const [musicDuration, setMusicDuration] = React.useState('')
   const [musicMode, setMusicMode] = React.useState('')
   const [musicFormat, setMusicFormat] = React.useState('')
-  const [voicePreviewText, setVoicePreviewText] = React.useState('你好，欢迎来到创作空间。')
+  const [voicePreviewText, setVoicePreviewText] = React.useState(DEFAULT_VOICE_PREVIEW)
   const [taskTrayOpen, setTaskTrayOpen] = React.useState(false)
   const [taskMessageFocus, setTaskMessageFocus] = React.useState<{ conversationId: string; messageId: string } | null>(null)
   const [loading, setLoading] = React.useState(true)
@@ -735,12 +476,14 @@ function App() {
   const [mobileSidebar, setMobileSidebar] = React.useState(false)
   const [copiedId, setCopiedId] = React.useState('')
   const [activeReferencePreview, setActiveReferencePreview] = React.useState<{ src: string } | null>(null)
-  const [loadAttempt, setLoadAttempt] = React.useState(0)
   const [pendingDeleteId, setPendingDeleteId] = React.useState('')
   const [editingMessageId, setEditingMessageId] = React.useState('')
   const [editingContent, setEditingContent] = React.useState('')
   const [settingsOpen, setSettingsOpen] = React.useState(false)
   const [modelMenuOpen, setModelMenuOpen] = React.useState(false)
+  const sidebarRef = React.useRef<HTMLElement>(null)
+  const menuTriggerRef = React.useRef<HTMLButtonElement>(null)
+  const chatPanelRef = React.useRef<HTMLElement>(null)
   const deleteCancelRef = React.useRef<HTMLButtonElement>(null)
   const deleteDialogRef = React.useRef<HTMLElement>(null)
   const deleteTriggerRef = React.useRef<HTMLElement | null>(null)
@@ -754,7 +497,7 @@ function App() {
   const modelPopoverRef = React.useRef<HTMLDivElement>(null)
   const draftsRef = React.useRef<Record<string, ConversationDraft>>({})
   const localPersistenceRef = React.useRef<ReturnType<typeof createLocalChatPersistence> | null>(null)
-  const localStorageWarningShownRef = React.useRef(false)
+  const [saveProblems, setSaveProblems] = React.useState<Record<string, string>>({})
   const textareaRef = React.useRef<HTMLTextAreaElement>(null)
   const editingTextareaRef = React.useRef<HTMLTextAreaElement>(null)
   const messagesRef = React.useRef<HTMLDivElement>(null)
@@ -762,8 +505,10 @@ function App() {
   const activeIdRef = React.useRef('')
   const workspaceModeRef = React.useRef<CreativeMode>('chat')
   const selectedModelRef = React.useRef('')
-  const modelsRef = React.useRef<ModelItem[]>([])
-  const creativeModelsRef = React.useRef<Record<'image' | 'video' | 'music' | 'voice', ModelItem[]>>({ image: [], video: [], music: [], voice: [] })
+  const modelsRef = React.useRef(models)
+  modelsRef.current = models
+  const creativeModelsRef = React.useRef(creativeModels)
+  creativeModelsRef.current = creativeModels
   const selectedCreativeModelsRef = React.useRef<Record<'image' | 'video' | 'music' | 'voice', string>>({ image: '', video: '', music: '', voice: '' })
   const conversationRunsRef = React.useRef(createConversationRunRegistry<CreativeMode>())
   const generatingRef = React.useRef(false)
@@ -771,8 +516,10 @@ function App() {
   const agentRevisionRef = React.useRef(makeId('revision'))
   const loadingRef = React.useRef(loading)
   const errorRef = React.useRef<ErrorDetail | null>(error)
-  loadingRef.current = loading
-  errorRef.current = error
+  const textError = error || (catalogs.chat.status === 'error' ? platformErrorDetail(catalogs.chat.cause) : null)
+  const textLoading = loading || (!error && catalogs.chat.status === 'loading')
+  loadingRef.current = textLoading
+  errorRef.current = textError
   const saveTimerRef = React.useRef<number | null>(null)
   const toastTimerRef = React.useRef<number | null>(null)
   const toastRemainingRef = React.useRef(8000)
@@ -808,16 +555,6 @@ function App() {
     if (!conversationRunsRef.current.end(conversationId, controller)) return
     generatingRef.current = conversationRunsRef.current.hasAny
     setRunRevision((revision) => revision + 1)
-    if (conversationsRef.current.length > MAX_CONVERSATIONS) {
-      const sorted = sortConversations(conversationsRef.current, conversationsRef.current.length)
-      const runningIds = new Set(conversationRunsRef.current.ids())
-      const protectedIds = new Set([...runningIds, activeIdRef.current])
-      const next = [
-        ...sorted.filter((conversation) => protectedIds.has(conversation.id)),
-        ...sorted.filter((conversation) => !protectedIds.has(conversation.id)).slice(0, Math.max(0, MAX_CONVERSATIONS - protectedIds.size)),
-      ]
-      if (next.length < conversationsRef.current.length) updateConversations(() => next, true)
-    }
   }
   const updateConversationStatus = (conversationId: string, message: string, kind: StatusKind) => {
     if (activeIdRef.current !== conversationId) return
@@ -943,6 +680,42 @@ function App() {
     return () => document.removeEventListener('keydown', handleKeyDown)
   }, [taskTrayOpen])
 
+  React.useLayoutEffect(() => {
+    const mobile = window.matchMedia('(max-width: 760px)')
+    const sidebar = sidebarRef.current!
+    const panel = chatPanelRef.current!
+    const sync = () => {
+      sidebar.inert = mobile.matches && !mobileSidebar
+      panel.inert = mobile.matches && mobileSidebar
+      if (!mobile.matches) setMobileSidebar(false)
+      else if (mobileSidebar) sidebar.querySelector<HTMLButtonElement>('.mobile-close')?.focus({ preventScroll: true })
+      else if (sidebar.contains(document.activeElement)) menuTriggerRef.current?.focus()
+    }
+    sync()
+    mobile.addEventListener('change', sync)
+    return () => {
+      mobile.removeEventListener('change', sync)
+      panel.inert = false
+      if (mobileSidebar && mobile.matches) menuTriggerRef.current?.focus({ preventScroll: true })
+    }
+  }, [mobileSidebar])
+
+  const handleSidebarKeys = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (!mobileSidebar || pendingDeleteId || event.nativeEvent.isComposing) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      setMobileSidebar(false)
+    } else if (event.key === 'Tab') {
+      const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')
+      const first = buttons[0], last = buttons[buttons.length - 1]
+      if (event.shiftKey ? document.activeElement === first : document.activeElement === last) {
+        event.preventDefault()
+        const target = event.shiftKey ? last : first
+        target?.focus()
+      }
+    }
+  }
+
   React.useEffect(() => {
     if (!pendingDeleteId) return
     deleteCancelRef.current?.focus()
@@ -968,23 +741,49 @@ function App() {
     return () => document.removeEventListener('keydown', handleKeyDown)
   }, [pendingDeleteId])
 
+  const reportSave = React.useCallback((key: string, saved: boolean) => {
+    const reason = localPersistenceRef.current?.readOnlyReason(key)
+    const label = key === CONVERSATIONS_KEY ? '聊天记录' : '草稿'
+    const message = saved ? '' : reason === 'unreadable'
+      ? `本地${label}无法完整读取，已保留原件。`
+      : reason === 'changed' ? `其他窗口已更新${label}，当前修改未写入。`
+        : `${label}写入失败，请检查浏览器存储权限和剩余空间。`
+    setSaveProblems(current => {
+      if ((current[key] || '') === message) return current
+      const next = { ...current }
+      if (message) next[key] = message
+      else delete next[key]
+      return next
+    })
+  }, [])
+
+  const saveWarning = Object.values(saveProblems).join('')
+  React.useEffect(() => {
+    if (saveWarning) showToast({ code: 'LOCAL_STORAGE_WRITE_FAILED', message: saveWarning + '离开前请导出备份。' }, 'export')
+    else setToast(current => current?.action === 'export' ? null : current)
+  }, [saveWarning, showToast])
+
+  const exportBackup = () => {
+    const data = {
+      conversations: conversationSnapshot(conversationsRef.current),
+      drafts: storedDraftSnapshot(draftsRef.current),
+    }
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }))
+    link.download = `chat-backup-${now().slice(0, 10)}.json`
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 30_000)
+  }
+
   const persistNow = React.useCallback((value: Conversation[]) => {
-    const snapshot = fitStorageSnapshot(value)
-    const saved = localPersistenceRef.current?.saveConversations(snapshot) ?? false
-    if (!saved && !localStorageWarningShownRef.current) {
-      localStorageWarningShownRef.current = true
-      showToast({ code: 'LOCAL_STORAGE_WRITE_FAILED', message: '本地存储空间不足，聊天记录未能保存。请清理浏览器空间后重试。' }, 'none')
-    } else if (saved) localStorageWarningShownRef.current = false
-  }, [showToast])
+    const persistence = localPersistenceRef.current
+    if (persistence) reportSave(CONVERSATIONS_KEY, persistence.saveConversations(conversationSnapshot(value)))
+  }, [reportSave])
 
   const persistDraftsNow = React.useCallback(() => {
-    const snapshot = fitStoredDraftSnapshot(draftsRef.current)
-    const saved = localPersistenceRef.current?.saveDrafts(snapshot) ?? false
-    if (!saved && !localStorageWarningShownRef.current) {
-      localStorageWarningShownRef.current = true
-      showToast({ code: 'LOCAL_STORAGE_WRITE_FAILED', message: '本地存储空间不足，草稿未能保存。请清理浏览器空间后重试。' }, 'none')
-    } else if (saved) localStorageWarningShownRef.current = false
-  }, [showToast])
+    const persistence = localPersistenceRef.current
+    if (persistence) reportSave(DRAFTS_KEY, persistence.saveDrafts(storedDraftSnapshot(draftsRef.current)))
+  }, [reportSave])
 
   const scheduleDraftPersist = React.useCallback(() => {
     if (draftSaveTimerRef.current !== null) return
@@ -994,16 +793,15 @@ function App() {
     }, 250)
   }, [persistDraftsNow])
 
-  const updateConversations = React.useCallback((updater: (current: Conversation[]) => Conversation[], immediate = false) => {
-    const sorted = sortConversations(updater(conversationsRef.current), conversationsRef.current.length + 1)
-    const runningIds = new Set(conversationRunsRef.current.ids())
-    const protectedIds = new Set([...runningIds, activeIdRef.current])
-    const protectedConversations = sorted.filter((conversation) => protectedIds.has(conversation.id))
-    const other = sorted.filter((conversation) => !protectedIds.has(conversation.id))
-    const next = [...protectedConversations, ...other.slice(0, Math.max(0, MAX_CONVERSATIONS - protectedConversations.length))]
+  const replaceConversations = React.useCallback((next: Conversation[]) => {
     conversationsRef.current = next
     agentRevisionRef.current = makeId('revision')
     setConversations(next)
+  }, [])
+
+  const updateConversations = React.useCallback((updater: (current: Conversation[]) => Conversation[], immediate = false) => {
+    const next = sortConversations(updater(conversationsRef.current))
+    replaceConversations(next)
     if (immediate) {
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = null
@@ -1014,26 +812,19 @@ function App() {
         persistNow(conversationsRef.current)
       }, 350)
     }
-  }, [persistNow])
+  }, [persistNow, replaceConversations])
 
   React.useEffect(() => {
     let active = true
     const load = async () => {
-      setLoading(true)
-      setError(null)
-      setModels([])
-      modelsRef.current = []
-      setCreativeModels({ image: [], video: [], music: [], voice: [] })
-      creativeModelsRef.current = { image: [], video: [], music: [], voice: [] }
-      setSelectedModel('')
-      selectedModelRef.current = ''
       try {
-        await createChatSession()
-        let accountScope = app.session()?.account_scope || ''
-        if (!accountScope) accountScope = (await app.auth.status()).accountScope || ''
-        if (!accountScope) throw Object.assign(new Error('无法识别当前平台账户，聊天记录无法安全地保存到本地。'), { code: 'APP_ACCOUNT_SCOPE_UNAVAILABLE' })
+        const session = await createChatSession()
+        if (!active) return
+        const accountScope = session.account_scope
+        if (!accountScope) throw Object.assign(new Error('请先登录平台账户。'), { code: electronHost ? 'APP_LOGIN_REQUIRED' : 'APP_ACCOUNT_SCOPE_UNAVAILABLE' })
+        currentAccountScope = accountScope
         const localPersistence = createLocalChatPersistence({
-          storage: window.localStorage,
+          storage: chatStorage(),
           legacyStorage: app.storage,
           appId: appManifest.id,
           accountScope,
@@ -1041,28 +832,31 @@ function App() {
           draftsKey: DRAFTS_KEY,
         })
         localPersistenceRef.current = localPersistence
-        const [catalogResults, localState] = await Promise.all([
-          Promise.allSettled([
-            appApiGet('/models'),
-            appApiGet('/images/models'),
-            appApiGet('/videos/models'),
-            appApiGet('/music/models'),
-            appApiGet('/voice-design/models'),
-          ]),
-          localPersistence.load(),
-        ])
+        const history = localPersistence.load()
+        const loader = createModelCatalogLoader(async path => {
+          const [payload] = await Promise.all([appApiGet(path), history])
+          return payload
+        }, (mode, state) => {
+          if (!active) return
+          setCatalogs(current => ({ ...current, [mode]: state }))
+          if (state.status !== 'ready' && state.status !== 'empty') return
+          const current = conversationsRef.current.find(item => item.id === activeIdRef.current)
+          const requested = current?.mode === mode ? current.model : undefined
+          const selected = preferredModel(state.models, requested)
+          if (mode === 'chat') {
+            selectedModelRef.current = selected
+            setSelectedModel(selected)
+          } else {
+            selectedCreativeModelsRef.current = { ...selectedCreativeModelsRef.current, [mode]: selected }
+            setSelectedCreativeModels(selectedCreativeModelsRef.current)
+          }
+        })
+        catalogLoaderRef.current = loader
+        loader.start()
+        const localState = await history
         if (!active) return
-        const [textResult, imageResult, videoResult, musicResult, voiceResult] = catalogResults
-        const availableModels = textResult.status === 'fulfilled' ? modelsForMode(textResult.value, 'chat') : []
-        const nextCreativeModels = {
-          image: imageResult.status === 'fulfilled' ? modelsForMode(imageResult.value, 'image') : [],
-          video: videoResult.status === 'fulfilled' ? modelsForMode(videoResult.value, 'video') : [],
-          music: musicResult.status === 'fulfilled' ? modelsForMode(musicResult.value, 'music') : [],
-          voice: voiceResult.status === 'fulfilled' ? modelsForMode(voiceResult.value, 'voice') : [],
-        }
-        if (!availableModels.length && !nextCreativeModels.image.length && !nextCreativeModels.video.length && !nextCreativeModels.music.length && !nextCreativeModels.voice.length
-          && textResult.status === 'rejected' && imageResult.status === 'rejected' && videoResult.status === 'rejected' && musicResult.status === 'rejected' && voiceResult.status === 'rejected') {
-          throw textResult.reason
+        for (const key of [CONVERSATIONS_KEY, DRAFTS_KEY]) {
+          if (localPersistence.readOnlyReason(key)) reportSave(key, false)
         }
         const stored = normalizeConversations(localState.conversations)
         const storedDrafts = normalizeStoredDrafts(localState.drafts)
@@ -1070,8 +864,8 @@ function App() {
         for (const [conversationId, modeDrafts] of Object.entries(storedDrafts)) {
           for (const [mode, draft] of Object.entries(modeDrafts) as Array<[CreativeMode, StoredConversationDraft]>) {
             draftsRef.current[`${conversationId}:${mode}`] = {
-                input: draft.input,
-                previewText: draft.previewText,
+              input: draft.input,
+              previewText: draft.previewText,
               references: draft.references.map((reference) => ({
                 id: reference.id,
                 file: new File([], reference.name, { type: reference.contentType || 'image/png' }),
@@ -1083,21 +877,11 @@ function App() {
             }
           }
         }
-        const loaded = stored.length ? stored : [createConversation(modelId(availableModels[0] || {}), 'chat')]
+        const loaded = restoreDraftConversations(stored, storedDrafts)
+        if (!loaded.length) loaded.push(createConversation())
         conversationsRef.current = loaded
         agentRevisionRef.current = makeId('revision')
         setConversations(loaded)
-        const firstModel = preferredModel(availableModels, stored[0]?.mode === 'chat' ? stored[0]?.model : '')
-        const selectedImages = preferredModel(nextCreativeModels.image, stored[0]?.mode === 'image' ? stored[0]?.model : '')
-        const selectedVideos = preferredModel(nextCreativeModels.video, stored[0]?.mode === 'video' ? stored[0]?.model : '')
-        const selectedMusic = preferredModel(nextCreativeModels.music, stored[0]?.mode === 'music' ? stored[0]?.model : '')
-        const selectedVoice = preferredModel(nextCreativeModels.voice, stored[0]?.mode === 'voice' ? stored[0]?.model : '')
-        selectedModelRef.current = firstModel
-        setSelectedModel(firstModel)
-        selectedCreativeModelsRef.current = { image: selectedImages, video: selectedVideos, music: selectedMusic, voice: selectedVoice }
-        setSelectedCreativeModels({ image: selectedImages, video: selectedVideos, music: selectedMusic, voice: selectedVoice })
-        creativeModelsRef.current = nextCreativeModels
-        setCreativeModels(nextCreativeModels)
         setActiveId(loaded[0].id)
         activeIdRef.current = loaded[0].id
         const initialMode = loaded[0].mode || 'chat'
@@ -1105,97 +889,10 @@ function App() {
         workspaceModeRef.current = initialMode
         const initialDraft = draftsRef.current[`${loaded[0].id}:${initialMode}`] || { input: '', references: [] }
         setInput(initialDraft.input)
-        setVoicePreviewText(initialDraft.previewText || '你好，欢迎来到创作空间。')
+        setVoicePreviewText(initialDraft.previewText || DEFAULT_VOICE_PREVIEW)
         setReferences(initialDraft.references)
-        setModels(availableModels)
-        modelsRef.current = availableModels
-        if (availableModels.length || nextCreativeModels.image.length || nextCreativeModels.video.length || nextCreativeModels.music.length || nextCreativeModels.voice.length) {
-          setStatus('平台已就绪')
-          setStatusKind('ready')
-        } else {
-          setError({
-            code: 'NO_TEXT_MODELS',
-            message: '应用已连接平台，但当前没有可用的文本或媒体模型。请在平台模型目录启用后重试。',
-          })
-          setStatus('已连接，但没有可用模型')
-          setStatusKind('error')
-        }
-        if (!stored.length) persistNow(loaded)
-        if (Object.keys(storedDrafts).length) {
-          // Restore the durable asset identities into usable File objects. The
-          // original bytes never enter app storage; only the asset ID does.
-          void Promise.all(Object.entries(storedDrafts).flatMap(([conversationId, modeDrafts]) =>
-            Object.entries(modeDrafts).map(async ([mode, draft]) => {
-              if (!draft.references.length) return
-              const restoredReferences = await Promise.all(draft.references.map(async (reference) => {
-                try {
-                  const restored = await restoreReferenceAsset(referenceAssetApi, reference.assetId, reference.name, mode === 'image')
-                  if (restored.preview.startsWith('blob:')) referenceURLsRef.current.add(restored.preview)
-                  return {
-                    id: reference.id,
-                    file: restored.file,
-                    preview: restored.preview,
-                    assetId: restored.asset.id,
-                    url: restored.asset.url,
-                    contentType: restored.asset.contentType,
-                    uploadState: 'ready' as const,
-                  }
-                } catch (restoreError) {
-                  return {
-                    id: reference.id,
-                    file: new File([], reference.name, { type: reference.contentType || 'image/png' }),
-                    preview: '',
-                    assetId: reference.assetId,
-                    contentType: reference.contentType,
-                    uploadState: 'error' as const,
-                    uploadError: platformErrorDetail(restoreError).message,
-                  }
-                }
-              }))
-              const key = `${conversationId}:${mode}`
-              const currentDraft = draftsRef.current[key]
-              if (!currentDraft) {
-                restoredReferences.forEach((reference) => {
-                  if (reference.preview.startsWith('blob:')) {
-                    URL.revokeObjectURL(reference.preview)
-                    referenceURLsRef.current.delete(reference.preview)
-                  }
-                })
-                return
-              }
-              const restoredById = new Map(restoredReferences.map((reference) => [reference.id, reference]))
-              const references = currentDraft.references.map((reference) => {
-                const restored = restoredById.get(reference.id)
-                return restored ? { ...reference, ...restored } : reference
-              })
-              const retainedIDs = new Set(references.map((reference) => reference.id))
-              restoredReferences.forEach((reference) => {
-                if (retainedIDs.has(reference.id) || !reference.preview.startsWith('blob:')) return
-                URL.revokeObjectURL(reference.preview)
-                referenceURLsRef.current.delete(reference.preview)
-              })
-              draftsRef.current[key] = { input: currentDraft.input, references, previewText: currentDraft.previewText }
-              scheduleDraftPersist()
-              if (activeIdRef.current === conversationId && (conversationsRef.current.find((conversation) => conversation.id === conversationId)?.mode || 'chat') === mode) {
-                setInput(currentDraft.input)
-                setVoicePreviewText(currentDraft.previewText || '你好，欢迎来到创作空间。')
-                setReferences(references)
-              }
-            })
-          ))
-        }
-        const staleMedia = loaded.flatMap((conversation) => conversation.messages.flatMap((message) =>
-          (message.media || []).filter((asset) => asset.assetId).map((asset) => ({ conversationId: conversation.id, messageId: message.id, asset }))
-        ))
-        if (staleMedia.length) {
-          void Promise.all(staleMedia.map(async ({ conversationId, messageId, asset }) => {
-            try {
-              const refreshed = await appApiGet<Record<string, unknown>>(`/media/assets/${encodeURIComponent(asset.assetId!)}`)
-              const url = typeof refreshed.url === 'string' ? refreshed.url : typeof refreshed.content_url === 'string' ? refreshed.content_url : ''
-              if (url && active) updateStoredMedia(conversationId, messageId, asset.id, url)
-            } catch { /* Keep the saved output visible as an expired asset reference. */ }
-          }))
-        }
+        setStatus('平台已就绪')
+        setStatusKind('ready')
       } catch (loadError) {
         if (!active) return
         const detail = platformErrorDetail(loadError)
@@ -1207,8 +904,7 @@ function App() {
       }
     }
     void load()
-    return () => {
-      active = false
+    const flushPending = () => {
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current)
         saveTimerRef.current = null
@@ -1220,14 +916,21 @@ function App() {
         persistDraftsNow()
       }
     }
-  }, [loadAttempt, persistDraftsNow, persistNow])
-
-  React.useEffect(() => () => {
-    conversationRunsRef.current.abortAll()
-    generatingRef.current = false
-    autoRecoveryControllersRef.current.forEach((controller) => controller.abort())
-    autoRecoveryControllersRef.current.clear()
-  }, [])
+    window.addEventListener('pagehide', flushPending)
+    return () => {
+      active = false
+      window.removeEventListener('pagehide', flushPending)
+      flushPending()
+      catalogLoaderRef.current?.dispose()
+      catalogLoaderRef.current = null
+      localPersistenceRef.current = null
+      currentAccountScope = ''
+      conversationRunsRef.current.abortAll()
+      generatingRef.current = false
+      autoRecoveryControllersRef.current.forEach(controller => controller.abort())
+      autoRecoveryControllersRef.current.clear()
+    }
+  }, [persistDraftsNow, persistNow, reportSave])
 
   React.useEffect(() => {
     activeIdRef.current = activeId
@@ -1237,10 +940,9 @@ function App() {
   }, [activeId])
 
   const runningConversationCount = conversationRunsRef.current.size
-  const sortedConversations = React.useMemo(
-    () => sortConversations(conversations, Math.max(MAX_CONVERSATIONS, conversationRunsRef.current.size)),
-    [conversations, runRevision],
-  )
+  const sortedConversations = conversations
+  const [historyLimit, setHistoryLimit] = React.useState(HISTORY_PAGE_SIZE)
+  React.useEffect(() => setHistoryLimit(HISTORY_PAGE_SIZE), [workspaceMode])
   const activeConversation = sortedConversations.find((conversation) => conversation.id === activeId) || sortedConversations[0]
   const activeMode = workspaceMode
   const activeRun = React.useMemo(
@@ -1249,23 +951,37 @@ function App() {
   )
   const generating = Boolean(activeRun)
   const preparingAttachments = activeRun?.phase === 'preparing'
-  const visibleConversations = React.useMemo(
+  const matchingConversations = React.useMemo(
     () => sortedConversations.filter((conversation) => conversationMatchesMode(conversation, activeMode)),
     [activeMode, sortedConversations],
   )
+  const visibleConversations = matchingConversations.filter((item, index) =>
+    index < historyLimit || item.id === activeId || isConversationRunning(item.id))
   const creativeTasks = React.useMemo(() => creativeTaskSummaries(sortedConversations), [sortedConversations])
   const activeMessages = activeConversation?.messages.filter((message) => messageMatchesMode(message, activeMode, activeConversation.mode || 'chat')) || []
   const activeCreationType: 'music' | 'voice' = activeMode === 'voice' ? 'voice' : 'music'
   const modelsForWorkspace = activeMode === 'chat' ? models : creativeModels[activeMode]
   const activeSelectedModel = activeMode === 'chat' ? selectedModel : selectedCreativeModels[activeMode]
   const currentModel = modelsForWorkspace.find((item) => modelId(item) === activeSelectedModel)
+  const attachmentLimit = maxAttachmentsForMode(activeMode, currentModel)
   const pendingDeleteConversation = sortedConversations.find((conversation) => conversation.id === pendingDeleteId)
   const noTextModels = error?.code === 'NO_TEXT_MODELS'
-  const noModelsForMode = modelsForWorkspace.length === 0
+  const catalog = catalogs[activeMode]
+  const catalogLoading = !error && catalog.status === 'loading'
+  const catalogError = catalog.status === 'error' ? platformErrorDetail(catalog.cause) : null
+  const noModelsForMode = catalog.status === 'empty'
+  const needsLogin = requiresOAuthAuthorization(catalogError)
+  const showLoading = loading || catalogLoading
+  const retryCatalog = () => {
+    if (needsLogin) void loginPlatform()
+    else void catalogLoaderRef.current?.load(activeMode)
+  }
   const activeAudioMode = isAudioMode(activeMode)
   const hasConnectionError = Boolean(error && !noTextModels)
-  const visibleStatusKind = statusKind === 'error' && !hasConnectionError ? 'ready' : statusKind
+  const visibleStatusKind = hasConnectionError || catalogError ? 'error' : showLoading ? 'loading' : statusKind === 'error' ? 'ready' : statusKind
 
+  const videoDraft = { duration: videoDuration, resolution: videoResolution, aspectRatio: videoAspectRatio }
+  const video = videoSelection(currentModel, videoDraft, references.length)
   const currentImageOptions = activeMode === 'image' ? imageOptions(currentModel) : imageOptions(undefined)
   const currentImageSettings = resolveImageSettings(currentModel, imageSettingsByModel[activeSelectedModel])
   const currentImageRatios = activeMode === 'image' ? imageAspectRatios(currentModel, currentImageSettings.resolution) : []
@@ -1294,7 +1010,12 @@ function App() {
 
   const saveActiveDraft = (conversationId = activeIdRef.current, mode = activeMode) => {
     if (!conversationId) return
-    draftsRef.current[draftKey(conversationId, mode)] = { input: inputRef.current, references: [...referencesRef.current], previewText: mode === 'voice' ? voicePreviewTextRef.current : undefined }
+    const key = draftKey(conversationId, mode)
+    const previous = draftsRef.current[key]
+    const previewText = mode === 'voice' ? voicePreviewTextRef.current : undefined
+    if (!previous && !inputRef.current && !referencesRef.current.length && (!previewText || previewText === DEFAULT_VOICE_PREVIEW)) return
+    if (previous && previous.input === inputRef.current && previous.references === referencesRef.current && previous.previewText === previewText) return
+    draftsRef.current[key] = { input: inputRef.current, references: referencesRef.current, previewText }
     scheduleDraftPersist()
   }
 
@@ -1325,7 +1046,7 @@ function App() {
       setSelectedCreativeModels(next)
     }
     setInput(draft.input)
-    setVoicePreviewText(draft.previewText || '你好，欢迎来到创作空间。')
+    setVoicePreviewText(draft.previewText || DEFAULT_VOICE_PREVIEW)
     setReferences(draft.references)
     setError(null)
     dismissToast()
@@ -1350,7 +1071,7 @@ function App() {
     setError(null)
     setStatus(message)
     setStatusKind('loading')
-    setLoadAttempt((attempt) => attempt + 1)
+    reconnect()
   }
 
   const loginPlatform = async () => {
@@ -1360,12 +1081,14 @@ function App() {
     }
     dismissToast()
     setError(null)
-    setStatus('正在打开 OAuth 授权...')
+    setLoading(true)
+    setStatus('正在打开平台登录窗口…')
     setStatusKind('loading')
     try {
       await app.auth.login()
       retryConnection('授权完成，正在加载应用...')
     } catch (loginError) {
+      setLoading(false)
       const detail = platformErrorDetail(loginError)
       setError(detail)
       setStatus(displayError(detail))
@@ -1382,13 +1105,19 @@ function App() {
   }
 
   const newConversation = () => {
-    if (loading) return
+    if (loading || !activeIdRef.current) return
     saveActiveDraft()
     const modeModel = selectModelForMode(workspaceMode)
+    if (activeConversation && !activeConversation.messages.length && !activeConversation.agentCreated &&
+      !input.trim() && !references.length && (activeMode !== 'voice' || voicePreviewText === DEFAULT_VOICE_PREVIEW)) {
+      setMobileSidebar(false)
+      window.requestAnimationFrame(() => textareaRef.current?.focus())
+      return
+    }
     const conversation = createConversation(modeModel, workspaceMode)
     activeIdRef.current = conversation.id
     setActiveId(conversation.id)
-    updateConversations((current) => [conversation, ...current], true)
+    replaceConversations([conversation, ...conversationsRef.current])
     activateConversation(conversation, true, false)
     setStatus('新对话已创建')
     setStatusKind('ready')
@@ -1397,6 +1126,7 @@ function App() {
   }
 
   const switchConversationMode = (nextMode: CreativeMode) => {
+    if (!activeIdRef.current) return
     if (nextMode === activeMode) {
       setMobileSidebar(false)
       return
@@ -1413,7 +1143,7 @@ function App() {
     if (!nextConversation) {
       nextConversation = createConversation(selectModelForMode(nextMode), nextMode)
       activeIdRef.current = nextConversation.id
-      updateConversations((current) => [nextConversation!, ...current], true)
+      replaceConversations([nextConversation, ...conversationsRef.current])
     }
     activateConversation(nextConversation, true, false, nextMode)
   }
@@ -1543,7 +1273,7 @@ function App() {
         updateConversations((current) => current.map((item) => item.id === conversation.id ? { ...item, mode, updatedAt: now() } : item), true)
         activateConversation({ ...conversation, mode }, false)
         setInput(source.content)
-        setVoicePreviewText(source.previewText || '你好，欢迎来到创作空间。')
+        setVoicePreviewText(source.previewText || DEFAULT_VOICE_PREVIEW)
         const assetIds = source.attachmentAssetIds || []
         const names = source.attachmentNames || []
         if (assetIds.length && assetIds.length === names.length) {
@@ -1590,7 +1320,9 @@ function App() {
     const restored = value.slice(0, MAX_MESSAGE_LENGTH)
     const key = draftKey(conversationId, 'chat')
     const current = draftsRef.current[key] || { input: '', references: [] }
+    if (current.input && current.input !== restored) return
     draftsRef.current[key] = { ...current, input: restored }
+    scheduleDraftPersist()
     if (isDraftVisible(conversationId, 'chat')) setInput(restored)
   }
 
@@ -1601,11 +1333,33 @@ function App() {
   }
 
   const updateStoredMedia = (conversationId: string, messageId: string, assetId: string, url: string) => {
-    updateMessage(conversationId, messageId, (message) => ({
-      ...message,
-      media: message.media?.map((asset) => asset.id === assetId ? { ...asset, url } : asset),
-    }), true)
+    // Refreshing a delivery URL is not a new message or a durable edit.
+    const next = conversationsRef.current.map(item => item.id !== conversationId ? item : {
+      ...item,
+      messages: item.messages.map(message => message.id !== messageId ? message : {
+        ...message, media: message.media?.map(asset => asset.id === assetId ? { ...asset, url } : asset),
+      }),
+    })
+    conversationsRef.current = next
+    setConversations(next)
   }
+
+  React.useEffect(() => {
+    if (loading || !activeId) return
+    let active = true
+    const conversation = conversationsRef.current.find(item => item.id === activeId)
+    for (const message of conversation?.messages || []) {
+      if (!messageMatchesMode(message, activeMode, conversation?.mode || 'chat')) continue
+      for (const asset of message.media || []) {
+        if (!asset.assetId || asset.url) continue
+        void appApiGet<Record<string, unknown>>(`/media/assets/${encodeURIComponent(asset.assetId)}`).then(metadata => {
+          const url = metadata.url || metadata.content_url
+          if (active && typeof url === 'string' && url) updateStoredMedia(activeId, message.id, asset.id, url)
+        }).catch(() => { /* Keep the manual refresh action available. */ })
+      }
+    }
+    return () => { active = false }
+  }, [loading, activeId, activeMode])
 
   const refreshAssetMedia = async (conversationId: string, messageId: string, asset: CreativeAsset) => {
     if (!asset.assetId) return
@@ -1656,7 +1410,7 @@ function App() {
     let output = ''
     let lastEventData: unknown = null
     try {
-      const restoredRequestMessages = await restoreRequestMessages(requestMessages)
+      const restoredRequestMessages = await restoreRequestMessages(requestMessages.slice(-MAX_CONTEXT_MESSAGES))
       for await (const event of app.api.stream<Record<string, unknown>>('/responses/stream', {
         method: 'POST',
         signal: controller.signal,
@@ -1873,6 +1627,13 @@ function App() {
     }
     const model = creativeModelId(currentModelForSubmit)
     let selectedReferences = retry ? [...retry.references] : [...references]
+    const submittedVideo = mode === 'video'
+      ? videoSelection(currentModelForSubmit, videoDraft, selectedReferences.length)
+      : undefined
+    if (submittedVideo?.savedAdaptive) {
+      showToast({ message: fixedVideoRatioMessage }, 'none')
+      return
+    }
     const imageSettingsForSubmit = resolveImageSettings(currentModelForSubmit, imageSettingsByModel[model])
     if ((mode === 'image' || mode === 'video') && selectedReferences.length && !supportsReferenceImages(currentModelForSubmit, mode)) {
       showToast({ message: `当前${modeLabel(mode)}模型不支持图片参考素材，请移除素材或选择其他模型。` }, 'none')
@@ -1995,7 +1756,7 @@ function App() {
         ? item.messages.map((message) => message.id === assistantId
           ? { ...message, content: '', state: 'streaming' as const, error: undefined, requestId: undefined, media: undefined, taskId: undefined, mode, idempotencyKey }
           : message)
-        : [...item.messages, userMessage, assistant].slice(-MAX_MESSAGES)
+        : [...item.messages, userMessage, assistant]
       return { ...item, title: item.messages.length ? item.title : titleFor(content), mode, model, updatedAt: now(), messages }
     }), true)
     if (isDraftVisible(conversation.id, mode)) setInput('')
@@ -2044,16 +1805,10 @@ function App() {
         } else {
           response = await app.api.request('/images/generations', { method: 'POST', signal: controller.signal, headers: mediaSubmissionHeaders('image', idempotencyKey), body: JSON.stringify(parameters) })
         }
-      } else if (mode === 'video') {
-        const durations = modelDurationOptions(currentModelForSubmit)
-        const duration = Number(selectedOption(videoDuration, durations, currentModelForSubmit, 'duration'))
-        const resolution = selectedOption(videoResolution, optionsFor(currentModelForSubmit, 'supported_resolutions', 'resolution'), currentModelForSubmit, 'resolution')
-        const ratio = selectedOption(videoAspectRatio, optionsFor(currentModelForSubmit, 'supported_aspect_ratios', 'aspect_ratio'), currentModelForSubmit, 'aspect_ratio')
+      } else if (mode === 'video' && submittedVideo) {
         const refs = selectedReferences.map((reference) => videoImageReference(reference.url || ''))
         const parameters = {
-          model, prompt: content, input_mode: refs.length ? 'reference_image' : 'text',
-          ...(duration > 0 ? { duration } : {}), ...(resolution ? { resolution } : {}), ...(ratio ? { aspect_ratio: ratio } : {}),
-          ...(currentModelForSubmit.supports_audio_generation ? { generate_audio: true } : {}),
+          model, prompt: content, ...submittedVideo.parameters,
           ...(refs.length ? { input_references: refs } : {}),
         }
         response = await app.api.request('/videos', { method: 'POST', signal: controller.signal, headers: mediaSubmissionHeaders('video', idempotencyKey), body: JSON.stringify(parameters) })
@@ -2244,18 +1999,19 @@ function App() {
     const assistantMessage: ChatMessage = { id: makeId('message'), role: 'assistant', content: '', createdAt: now(), state: 'streaming', mode: 'chat' }
     const requestMessages = [...conversation.messages.filter((message) => !message.mode || message.mode === 'chat'), userMessage]
     updateConversations((current) => current.map((item) => item.id === conversation.id
-      ? { ...item, mode: 'chat', title: item.messages.some((message) => message.role === 'user') ? item.title : titleFor(userMessage.content), model, updatedAt: now(), messages: [...item.messages, userMessage, assistantMessage].slice(-MAX_MESSAGES) }
+      ? { ...item, mode: 'chat', title: item.messages.some((message) => message.role === 'user') ? item.title : titleFor(userMessage.content), model, updatedAt: now(), messages: [...item.messages, userMessage, assistantMessage] }
       : item), true)
     if (isDraftVisible(conversation.id, 'chat')) setInput('')
     clearReferenceFiles(selectedReferences, conversation.id, 'chat')
     draftsRef.current[draftKey(conversation.id, 'chat')] = { input: '', references: [] }
     scheduleDraftPersist()
-    await executeStream(conversation.id, assistantMessage.id, requestMessages.slice(-MAX_MESSAGES), model)
+    await executeStream(conversation.id, assistantMessage.id, requestMessages, model)
   }
 
   const handleToastAction = () => {
     const detail = toast?.detail
     if (!detail || toast?.action === 'none') return
+    if (toast?.action === 'export') return exportBackup()
     if (canStartInteractiveLogin() && (toast?.action === 'login' || requiresOAuthAuthorization(detail) || detail.code === 'APP_LOGIN_NOT_ALLOWED')) void loginPlatform()
     else retryConnection()
   }
@@ -2330,8 +2086,8 @@ function App() {
       requestId: undefined,
     }
     const assistantMessage: ChatMessage = { id: makeId('message'), role: 'assistant', content: '', createdAt: now(), state: 'streaming', mode: 'chat' }
-    const requestMessages = [...previousMessages.filter((message) => isChatMessage(message, activeConversation.mode)), editedUserMessage].slice(-MAX_MESSAGES)
-    const nextMessages = [...previousMessages, editedUserMessage, assistantMessage].slice(-MAX_MESSAGES)
+    const requestMessages = [...previousMessages.filter((message) => isChatMessage(message, activeConversation.mode)), editedUserMessage]
+    const nextMessages = [...previousMessages, editedUserMessage, assistantMessage]
     updateConversations((current) => current.map((item) => item.id === activeConversation.id
       ? {
         ...item,
@@ -2385,6 +2141,7 @@ function App() {
       saveActiveDraft()
       const selected = preferredModel(modelsRef.current, model || selectedModelRef.current)
       const conversation = createConversation(selected || modelId(modelsRef.current[0] || {}))
+      conversation.agentCreated = true
       setActiveId(conversation.id)
       activeIdRef.current = conversation.id
       updateConversations(current => [conversation, ...current], true)
@@ -2408,9 +2165,9 @@ function App() {
       const assistantMessage: ChatMessage = { id: makeId('message'), role: 'assistant', content: '', createdAt: now(), state: 'streaming', mode: 'chat' }
       const requestMessages = [...conversation.messages.filter(message => !message.mode || message.mode === 'chat'), userMessage]
       updateConversations(current => current.map(item => item.id === conversation.id
-        ? { ...item, mode: 'chat', title: item.messages.some(message => message.role === 'user') ? item.title : titleFor(userMessage.content), model, updatedAt: now(), messages: [...item.messages, userMessage, assistantMessage].slice(-MAX_MESSAGES) }
+        ? { ...item, mode: 'chat', title: item.messages.some(message => message.role === 'user') ? item.title : titleFor(userMessage.content), model, updatedAt: now(), messages: [...item.messages, userMessage, assistantMessage] }
         : item), true)
-      const result = await executeStreamRef.current(conversation.id, assistantMessage.id, requestMessages.slice(-MAX_MESSAGES), model, signal)
+      const result = await executeStreamRef.current(conversation.id, assistantMessage.id, requestMessages, model, signal)
       signal.throwIfAborted()
       if (result?.state === 'error') throw Object.assign(new Error(result.error || '回复生成失败'), { code: 'CHAT_GENERATION_FAILED', executionStarted: true, retryable: true, nextAction: { type: 'retry', capability: 'send_message' } })
       const next = conversationsRef.current.find(item => item.id === conversation.id) || conversation
@@ -2433,12 +2190,12 @@ function App() {
     }
   }, [agentHost])
   React.useEffect(() => agent.setStatus(
-    loading ? { state: 'loading', reason: '正在连接平台', retryable: true, nextAction: { type: 'wait' } }
-      : error ? { state: 'error', reason: error.message, retryable: true, nextAction: { type: 'retry' } }
+    textLoading ? { state: 'loading', reason: '正在连接平台', retryable: true, nextAction: { type: 'wait' } }
+      : textError ? { state: 'error', reason: textError.message, retryable: true, nextAction: { type: 'retry' } }
         : generating ? { state: 'busy', reason: '正在生成回复', retryable: true, nextAction: { type: 'wait' } }
           : !models.length ? { state: 'no_document', reason: '当前没有可用的文本模型', retryable: true, nextAction: { type: 'retry' } }
             : { state: 'ready' },
-  { scope: 'chat.app', priority: 20 }), [error, generating, loading, models.length])
+  { scope: 'chat.app', priority: 20 }), [textError?.message, generating, textLoading, models.length])
 
   const copyMessage = async (message: ChatMessage) => {
     if (!message.content) return
@@ -2475,14 +2232,47 @@ function App() {
 
   const updateDraftReference = (conversationId: string, mode: CreativeMode, referenceId: string, updater: (reference: DraftReference) => DraftReference) => {
     const key = draftKey(conversationId, mode)
-    const currentDraft = draftsRef.current[key] || { input: '', references: [] }
+    const currentDraft = draftsRef.current[key]
+    if (!currentDraft?.references.some(reference => reference.id === referenceId)) return
     const references = currentDraft.references.map((reference) => reference.id === referenceId ? updater(reference) : reference)
     draftsRef.current[key] = { ...currentDraft, references }
-    if (activeIdRef.current === conversationId && activeMode === mode) {
+    if (isDraftVisible(conversationId, mode)) {
       setReferences((current) => current.map((reference) => reference.id === referenceId ? updater(reference) : reference))
     }
     scheduleDraftPersist()
   }
+
+  // Only the open draft needs usable previews (and original image-edit bytes).
+  // A late restore must not undo a removal, a manual retry, or a text edit.
+  React.useEffect(() => {
+    if (!activeId || loading) return
+    const key = draftKey(activeId, activeMode)
+    const draft = draftsRef.current[key]
+    if (!draft) return
+    let active = true
+    for (const reference of draft.references) {
+      if (reference.uploadState !== 'restoring' || !reference.assetId) continue
+      const stillNeeded = () => active && draftsRef.current[key]?.references.some(item =>
+        item.id === reference.id && item.assetId === reference.assetId && item.uploadState === 'restoring')
+      void restoreReferenceAsset(referenceAssetApi, reference.assetId, reference.file.name, activeMode === 'image').then(restored => {
+        if (!stillNeeded()) {
+          if (restored.preview.startsWith('blob:')) URL.revokeObjectURL(restored.preview)
+          return
+        }
+        if (restored.preview.startsWith('blob:')) referenceURLsRef.current.add(restored.preview)
+        updateDraftReference(activeId, activeMode, reference.id, current => ({
+          ...current, file: restored.file, preview: restored.preview, assetId: restored.asset.id,
+          url: restored.asset.url, contentType: restored.asset.contentType, uploadState: 'ready',
+        }))
+      }).catch(cause => {
+        if (!stillNeeded()) return
+        updateDraftReference(activeId, activeMode, reference.id, current => ({
+          ...current, uploadState: 'error', uploadError: platformErrorDetail(cause).message,
+        }))
+      })
+    }
+    return () => { active = false }
+  }, [activeId, activeMode, loading])
 
   const uploadReferenceDraft = (reference: DraftReference, conversationId: string, mode: CreativeMode): Promise<ReferenceAsset> => {
     if (reference.assetId) {
@@ -2701,12 +2491,6 @@ function App() {
   const currentQualityOptions = currentImageOptions.qualities
   const currentResolutionOptions = currentImageOptions.resolutions
   const currentImageCountOptions = currentImageOptions.countOptions
-  const currentVideoDurationOptions = modelDurationOptions(currentModel)
-  const currentVideoResolutions = (() => {
-    const supported = optionsFor(currentModel, 'supported_resolutions', 'resolution')
-    return supported.length ? supported : optionsFor(currentModel, 'resolution_tiers', 'resolution_tier')
-  })()
-  const currentAspectRatios = optionsFor(currentModel, 'supported_aspect_ratios', 'aspect_ratio')
   const currentMusicDurationOptions = modelDurationOptions(currentModel)
   const currentMusicModes = optionsFor(currentModel, 'audio_modes', 'audio_mode')
   const currentMusicFormats = optionsFor(currentModel, 'output_formats', 'output_format')
@@ -2716,17 +2500,16 @@ function App() {
   const currentImageAspectRatio = currentImageSettings.aspectRatio || ''
   const currentImageCountValue = String(currentImageSettings.count || 1)
   const currentImageCountIndex = Math.max(0, currentImageCountOptions.indexOf(Number(currentImageCountValue)))
-  const currentVideoDuration = selectedOption(videoDuration, currentVideoDurationOptions, currentModel, 'duration')
-  const currentVideoResolution = selectedOption(videoResolution, currentVideoResolutions, currentModel, 'resolution')
-  const currentVideoAspectRatio = selectedOption(videoAspectRatio, currentAspectRatios, currentModel, 'aspect_ratio')
   const currentMusicDuration = selectedOption(musicDuration, currentMusicDurationOptions, currentModel, 'duration')
   const currentMusicMode = selectedOption(musicMode, currentMusicModes, currentModel, 'audio_mode')
   const currentMusicFormat = selectedOption(musicFormat, currentMusicFormats, currentModel, 'output_format')
   const modelDisplayLabel = currentModel
     ? modelName(currentModel)
-    : loading
-      ? '正在加载模型'
-      : `暂无可用${modeLabel(activeMode)}模型`
+    : showLoading ? '正在加载模型'
+      : !activeId ? '等待连接'
+        : needsLogin ? '登录平台'
+          : catalogError ? '加载失败，点击重试'
+            : '重新检查模型'
   const hasCurrentImageSettings = currentImageOptions.qualities.length > 0
     || currentImageOptions.resolutions.length > 0
     || currentImageRatios.length > 0
@@ -2735,7 +2518,7 @@ function App() {
   const settingsSummary = activeMode === 'image'
     ? hasCurrentImageSettings ? imageSettingsSummary(currentImageSettings, currentModel) : ''
     : activeMode === 'video'
-      ? [currentVideoAspectRatio, currentVideoResolution ? videoResolutionLabel(currentVideoResolution) : '', currentVideoDuration ? `${currentVideoDuration} 秒` : ''].filter(Boolean).join(' · ')
+      ? [video.parameters.aspect_ratio, video.parameters.resolution ? videoResolutionLabel(video.parameters.resolution) : '', video.parameters.duration ? `${video.parameters.duration} 秒` : ''].filter(Boolean).join(' · ')
       : activeMode === 'music'
         ? [currentMusicDuration ? `${currentMusicDuration}s` : '', currentMusicMode, currentMusicFormat].filter(Boolean).join(' / ')
         : ''
@@ -2800,7 +2583,9 @@ function App() {
 
   return (
     <main className="app-shell">
-      <aside className={`sidebar ${mobileSidebar ? 'sidebar-open' : ''}`}>
+      <aside id="workspace-sidebar" ref={sidebarRef} role={mobileSidebar ? 'dialog' : undefined}
+        aria-modal={mobileSidebar || undefined} aria-label="工作台菜单" onKeyDown={handleSidebarKeys}
+        className={`sidebar ${mobileSidebar ? 'sidebar-open' : ''}`}>
         <div className="sidebar-head">
           <div className="brand"><span className="brand-icon" aria-hidden="true">✦</span><div><strong>即刻对话</strong><small>PROXY CHAT</small></div></div>
           <button className="mobile-close icon-button" type="button" onClick={() => setMobileSidebar(false)} aria-label="关闭工作台菜单" title="关闭工作台菜单">×</button>
@@ -2813,50 +2598,56 @@ function App() {
             className={`workspace-mode-button ${activeMode === item.id || item.id === 'music' && activeMode === 'voice' ? 'selected' : ''}`}
             aria-pressed={activeMode === item.id || item.id === 'music' && activeMode === 'voice'}
             onClick={() => changeMode(item.id === 'music' && !creativeModels.music.length && creativeModels.voice.length ? 'voice' : item.id)}
-            disabled={loading}
+            disabled={loading || !activeId}
           >
             <span className="workspace-mode-symbol" aria-hidden="true">{item.symbol}</span>
             <span>{item.label}</span>
             {(activeMode === item.id || item.id === 'music' && activeMode === 'voice') && <span className="workspace-mode-current" aria-hidden="true">当前</span>}
           </button>)}
         </nav>
-        <button className="new-chat" type="button" onClick={newConversation} disabled={loading}>
+        <button className="new-chat" type="button" onClick={newConversation} disabled={loading || !activeId}>
           <span aria-hidden="true">＋</span> 新建{modeLabel(activeMode)}
         </button>
-        <div className="conversation-label"><span>最近会话</span><small>{visibleConversations.length}</small></div>
+        <div className="conversation-label"><span>最近{modeLabel(activeMode)}</span><small>{matchingConversations.length}</small></div>
         <div className="conversation-list">
           {visibleConversations.map((conversation) => {
             const kind = conversationKind(conversation)
             const conversationRunning = isConversationRunning(conversation.id)
+            const draft = draftsRef.current[draftKey(conversation.id, activeMode)]
+            const hasDraft = draft && (draft.input.trim() || draft.references.length || (draft.previewText && draft.previewText !== DEFAULT_VOICE_PREVIEW))
+            const title = !conversation.messages.length && draft?.input.trim() ? titleFor(draft.input) : conversation.title
             return <div className={`conversation-item ${conversation.id === activeId ? 'active' : ''}`} key={conversation.id}>
               <button className="conversation-select" type="button" onClick={() => selectConversation(conversation.id)}>
                 <span className="conversation-symbol" aria-hidden="true">{kind === 'mixed' ? '✦' : isAudioMode(kind) ? '♫' : CREATIVE_MODES.find((item) => item.id === kind)?.symbol || '◌'}</span>
-                <span className="conversation-text"><strong>{conversation.title}</strong><small>{conversationRunning && <><span className="conversation-running-label">运行中</span> · </>}{conversation.messages.length ? `${conversationKindLabel(kind)} · ${formatConversationDate(conversation.updatedAt)}` : '空白对话'}</small></span>
+                <span className="conversation-text"><strong>{title}</strong><small>{conversationRunning && <><span className="conversation-running-label">运行中</span> · </>}{hasDraft ? '草稿' : conversation.messages.length ? `${conversationKindLabel(kind)} · ${formatConversationDate(conversation.updatedAt)}` : '空白对话'}</small></span>
               </button>
-              <button className="delete-conversation" type="button" onClick={() => requestRemoveConversation(conversation.id)} disabled={conversationRunning} title="删除对话" aria-label={`删除对话：${conversation.title}`}>×</button>
+              <button className="delete-conversation" type="button" onClick={() => requestRemoveConversation(conversation.id)} disabled={conversationRunning} title="删除对话" aria-label={`删除对话：${title}`}>×</button>
             </div>
           })}
+          {visibleConversations.length < matchingConversations.length && <button type="button" className="history-more" onClick={() => setHistoryLimit(limit => limit + HISTORY_PAGE_SIZE)}>显示更早的会话</button>}
           {!visibleConversations.length && <p className="sidebar-empty">该类型还没有会话</p>}
         </div>
         <div className="sidebar-footer">
           <span className={`connection-dot ${hasConnectionError ? 'offline' : ''}`} />
-          <span>{loading ? '正在连接' : hasConnectionError ? '连接异常' : noModelsForMode ? `已连接 · 无${modeLabel(activeMode)}模型` : '平台已连接'}</span>
+          <span>{loading ? '正在连接' : hasConnectionError ? '连接异常' : catalogError ? '模型加载失败' : catalogLoading ? '正在加载模型' : noModelsForMode ? `已连接 · 无${modeLabel(activeMode)}模型` : '平台已连接'}</span>
           <span className="footer-spacer" />
-          <span className="privacy-mark" title="会话按当前用户隔离保存">⌁</span>
+          {saveWarning
+            ? <button className="toast-action" type="button" onClick={exportBackup} title={saveWarning}>导出备份</button>
+            : <span className="privacy-mark" title="会话按当前用户隔离保存">⌁</span>}
         </div>
       </aside>
 
-      {mobileSidebar && <button className="sidebar-overlay" type="button" onClick={() => setMobileSidebar(false)} aria-label="关闭会话栏" />}
+      {mobileSidebar && <button className="sidebar-overlay" tabIndex={-1} type="button" onClick={() => setMobileSidebar(false)} aria-label="关闭会话栏" />}
 
-      <section className="chat-panel">
+      <section className="chat-panel" ref={chatPanelRef}>
         <header className="chat-header">
-          <button className="mobile-menu icon-button" type="button" onClick={() => setMobileSidebar(true)} aria-label="打开工作台菜单" title="打开工作台菜单">☰</button>
+          <button ref={menuTriggerRef} aria-expanded={mobileSidebar} aria-controls="workspace-sidebar" className="mobile-menu icon-button" type="button" onClick={() => setMobileSidebar(true)} aria-label="打开工作台菜单" title="打开工作台菜单">☰</button>
           <div className="chat-title"><span className="title-mode-symbol" aria-hidden="true">{activeAudioMode ? '♫' : CREATIVE_MODES.find((item) => item.id === activeMode)?.symbol || '◌'}</span><div><strong>{activeAudioMode ? '音频工作室' : `${modeLabel(activeMode)}工作室`}</strong><small>{activeConversation?.title || '新对话'}{activeMessages.length ? ` · ${activeMessages.length} 条消息` : ' · 开始创作'}</small></div></div>
           <div className="header-actions">
             <button ref={taskTrayTriggerRef} className="task-tray-trigger" type="button" onClick={() => setTaskTrayOpen(true)} aria-haspopup="dialog" aria-expanded={taskTrayOpen} aria-label={`创作任务，${creativeTasks.length} 项待处理任务`}>
               <span aria-hidden="true">◷</span> 创作任务{creativeTasks.length > 0 && <b>{creativeTasks.length}</b>}
             </button>
-            <div className={`status-chip ${runningConversationCount ? 'working' : visibleStatusKind}`}><i />{runningConversationCount ? generating ? `${runningConversationCount} 个会话运行中` : '其他会话运行中' : statusKind === 'working' ? '生成中' : hasConnectionError ? '需要处理' : statusKind === 'loading' ? '连接中' : noModelsForMode ? `暂无${modeLabel(activeMode)}模型` : '已就绪'}</div>
+            <div className={`status-chip ${runningConversationCount ? 'working' : visibleStatusKind}`}><i />{runningConversationCount ? generating ? `${runningConversationCount} 个会话运行中` : '其他会话运行中' : statusKind === 'working' ? '生成中' : hasConnectionError ? '需要处理' : catalogError ? '模型加载失败' : showLoading ? '加载中' : noModelsForMode ? `暂无${modeLabel(activeMode)}模型` : '已就绪'}</div>
           </div>
         </header>
 
@@ -2871,7 +2662,7 @@ function App() {
         >
           <span className="toast-badge" aria-hidden="true">!</span>
           <div className="toast-copy"><strong>{errorTitle(toast.detail)}</strong><span>{toast.detail.message}</span>{toast.detail.requestId && <small>请求编号 {toast.detail.requestId}</small>}</div>
-          {toast.action !== 'none' && <button className="toast-action" type="button" onClick={handleToastAction}>{errorActionLabel(toast.detail)}</button>}
+          {toast.action !== 'none' && <button className="toast-action" type="button" onClick={handleToastAction}>{toast.action === 'export' ? '导出备份' : errorActionLabel(toast.detail)}</button>}
           <button className="toast-close" type="button" onClick={dismissToast} aria-label="关闭提示" title="关闭">×</button>
         </div>}
 
@@ -2886,11 +2677,20 @@ function App() {
               <h1>还没有可用的{modeLabel(activeMode)}模型</h1>
               <p className="connection-state-copy">当前账户没有可用的{modeLabel(activeMode)}模型，请检查平台模型配置和应用权限。</p>
               <div className="connection-actions">
-                <button className="connection-primary" type="button" onClick={() => retryConnection()}>重新检查模型</button>
+                <button className="connection-primary" type="button" onClick={retryCatalog}>重新检查模型</button>
               </div>
             </div>
           )}
-          {!activeMessages.length && loading && (
+          {!activeMessages.length && !loading && !error && catalogError && (
+            <div className="connection-state connection-error-state" role="alert">
+              <div className="connection-state-icon error-icon" aria-hidden="true">!</div>
+              <h1>{needsLogin ? errorTitle(catalogError) : `${modeLabel(activeMode)}模型加载失败`}</h1>
+              <p className="connection-state-copy">{needsLogin ? displayError(catalogError) : '可以重新加载此类模型，也可以切换到其他创作类型。'}</p>
+              {catalogError.requestId && !needsLogin && <small>请求编号 {catalogError.requestId}</small>}
+              <div className="connection-actions"><button className="connection-primary" type="button" onClick={retryCatalog}>{needsLogin ? '登录平台' : '重新加载模型'}</button></div>
+            </div>
+          )}
+          {!activeMessages.length && showLoading && (
             <div className="connection-state loading-state" role="status" aria-live="polite" aria-busy="true">
               <div className="connection-state-icon loading-icon" aria-hidden="true">...</div>
               <p className="connection-state-kicker">正在建立连接</p>
@@ -2900,8 +2700,10 @@ function App() {
           )}
           {!activeMessages.length && !loading && hasConnectionError && error && (
             <div className="connection-state connection-error-state" role="alert" aria-live="assertive">
-              <div className="connection-state-icon error-icon" aria-hidden="true">!</div>
-              <p className="connection-state-kicker">暂时无法连接</p>
+              {requiresOAuthAuthorization(error)
+                ? <div className="connection-state-icon login-icon" aria-hidden="true">✦</div>
+                : <div className="connection-state-icon error-icon" aria-hidden="true">!</div>}
+              {!requiresOAuthAuthorization(error) && <p className="connection-state-kicker">暂时无法连接</p>}
               <h1>{errorTitle(error)}</h1>
               <p className="connection-state-copy">{displayError(error)}</p>
               <div className="connection-actions">
@@ -2913,12 +2715,12 @@ function App() {
               </div>
             </div>
           )}
-          {!activeMessages.length && !loading && !noModelsForMode && !error && (
+          {!activeMessages.length && !loading && catalog.status === 'ready' && !error && (
             <div className="welcome">
               <div className="welcome-symbol" aria-hidden="true">{CREATIVE_MODES.find((item) => item.id === activeMode)?.symbol || '◌'}</div>
               <p className="welcome-kicker">{activeMode === 'chat' ? 'GOOD TO HAVE YOU HERE' : `CREATE WITH ${modeLabel(activeMode).toUpperCase()}`}</p>
-              <h1>{activeMode === 'chat' ? '今天想聊点什么？' : `今天想创作什么${modeLabel(activeMode)}？`}</h1>
-              <p className="welcome-copy">{activeMode === 'chat' ? '把问题、想法或正在做的事交给我，我们一起把它理清楚。' : `描述你想要的${modeLabel(activeMode)}效果，模型和参数会根据当前平台能力提供。`}</p>
+              <h1>{activeMode === 'chat' ? '今天想聊点什么？' : activeMode === 'voice' ? '想设计怎样的音色？' : `今天想创作什么${modeLabel(activeMode)}？`}</h1>
+              <p className="welcome-copy">{activeMode === 'chat' ? '说说你的问题或想法，我们一起理清思路。' : `描述你想要的${modeLabel(activeMode)}效果，模型和参数会根据当前平台能力提供。`}</p>
               {activeMode === 'chat' && <div className="suggestions">
                 {SUGGESTIONS.map((suggestion) => <button type="button" key={suggestion} onClick={() => chooseSuggestion(suggestion)}>{suggestion}<span aria-hidden="true">↗</span></button>)}
               </div>}
@@ -2999,16 +2801,13 @@ function App() {
           ))}
         </div>
 
-        {!editingMessageId && <div className="composer-wrap">
+        {activeId && !editingMessageId && <div className="composer-wrap">
           <div className={`composer ${draggingReferences ? 'dragging' : ''}`} onDragOver={handleComposerDragOver} onDragLeave={handleComposerDragLeave} onDrop={handleComposerDrop}>
             {draggingReferences && <div className="drop-hint" aria-live="polite">松开以添加参考图片</div>}
             <div className="composer-input-row">
-              {(activeMode === 'chat' || activeMode === 'image' || activeMode === 'video') && <div className="composer-reference-stack" role="group" aria-label="参考图片和上传">
+              {(activeMode === 'chat' || activeMode === 'image' || activeMode === 'video') && (references.length > 0 || attachmentLimit > 0) && <div className="composer-reference-stack" role="group" aria-label="参考图片和上传">
                 <div className={`reference-card-stack${references.length ? ' has-references' : ''}`}>
-                  {references.map((reference, index) => <div
-                    className={`reference-preview ${index === 0 ? 'is-first' : index === 1 ? 'is-second' : index === 2 ? 'is-third' : 'is-later'}`}
-                    key={reference.id}
-                  >
+                  {references.map((reference) => <div className="reference-preview" key={reference.id}>
                     <button className={`reference-preview-image ${reference.preview ? '' : 'unavailable'}`} type="button" onClick={() => reference.preview && openReferencePreview(reference.preview)} disabled={!reference.preview} aria-label="预览图片">
                       {reference.preview ? <img src={reference.preview} alt={reference.file.name} /> : <span>图片<br />未恢复</span>}
                     </button>
@@ -3016,10 +2815,10 @@ function App() {
                     {reference.uploadState === 'error' && <button className="reference-upload-state error" type="button" onClick={() => void retryReference(reference)} title={reference.uploadError || '点击重试上传'} aria-label={`重试${reference.file.name}上传`}>!</button>}
                     <button type="button" onClick={() => removeReference(reference.id)} disabled={generating} aria-label={`移除${reference.file.name}`} title="移除图片">×</button>
                   </div>)}
-                  <label className="attachment-tile" aria-label={activeMode === 'chat' ? '添加图片附件' : '添加参考图片'}>
+                  {references.length < attachmentLimit && <label className="attachment-tile" aria-label={activeMode === 'chat' ? '添加图片附件' : '添加参考图片'}>
                     <input type="file" accept={referenceImageAccept()} multiple onChange={handleReferenceFiles} disabled={loading || generating || !currentModel} />
                     <span aria-hidden="true">＋</span>
-                  </label>
+                  </label>}
                 </div>
               </div>}
               {activeMode === 'voice' ? <div className="voice-inputs">
@@ -3030,8 +2829,8 @@ function App() {
             <div className="composer-bottom">
               <div className="composer-options">
                 {activeAudioMode && <div className="audio-type-switch" role="group" aria-label="音频创作类型">
-                  <button type="button" className={activeCreationType === 'music' ? 'selected' : ''} onClick={() => changeAudioCreationType('music')} disabled={loading || generating || !creativeModels.music.length}>音乐</button>
-                  <button type="button" className={activeCreationType === 'voice' ? 'selected' : ''} onClick={() => changeAudioCreationType('voice')} disabled={loading || generating || !creativeModels.voice.length}>音色设计</button>
+                  <button type="button" className={activeCreationType === 'music' ? 'selected' : ''} onClick={() => changeAudioCreationType('music')} disabled={loading || !activeId || generating}>音乐</button>
+                  <button type="button" className={activeCreationType === 'voice' ? 'selected' : ''} onClick={() => changeAudioCreationType('voice')} disabled={loading || !activeId || generating}>音色设计</button>
                 </div>}
                 <div className="model-menu-host" ref={modelPopoverRef}>
                   <button
@@ -3040,11 +2839,12 @@ function App() {
                     aria-expanded={modelMenuOpen}
                     aria-haspopup="listbox"
                     onClick={() => {
+                      if (catalogError || noModelsForMode) { retryCatalog(); return }
                       setSettingsOpen(false)
                       setModelMenuOpen((open) => !open)
                     }}
-                    disabled={loading || generating || !modelsForWorkspace.length}
-                    title={`选择平台${modeLabel(activeMode)}模型`}
+                    disabled={showLoading || !activeId || generating}
+                    title={catalogError || noModelsForMode ? modelDisplayLabel : `选择平台${modeLabel(activeMode)}模型`}
                   >
                     <span>{modelDisplayLabel}</span>
                     <b aria-hidden="true">⌄</b>
@@ -3119,11 +2919,11 @@ function App() {
                         <span className="settings-panel-hint">修改后下次生成生效</span>
                         <button className="settings-panel-close" type="button" onClick={closeSettings} aria-label="关闭视频参数" title="关闭">×</button>
                       </div>
-                      <ParameterChoices label="分辨率" value={currentVideoResolution} values={currentVideoResolutions}
+                      <ParameterChoices label="分辨率" value={video.parameters.resolution} values={video.resolutions}
                         onChange={setVideoResolution} columns={3} render={videoResolutionLabel} />
-                      <ParameterChoices label="比例" value={currentVideoAspectRatio} values={currentAspectRatios} ratios
+                      <ParameterChoices label="比例" value={video.parameters.aspect_ratio} values={video.ratios} ratios
                         onChange={setVideoAspectRatio} />
-                      {renderDurationSelect('时长', currentVideoDuration, currentVideoDurationOptions, setVideoDuration)}
+                      {renderDurationSelect('时长', video.duration, video.durations, setVideoDuration)}
                     </>}
                     {activeMode === 'music' && <>
                       {renderDurationControl('时长', currentMusicDuration, currentMusicDurationOptions, setMusicDuration)}
@@ -3139,11 +2939,13 @@ function App() {
                 {generating ? preparingAttachments
                   ? <button className="stop-button" type="button" disabled><span aria-hidden="true">…</span> 正在上传图片</button>
                   : <button className="stop-button" type="button" onClick={stopGeneration}><span aria-hidden="true">■</span> 停止生成</button>
-                  : <button className="send-button" type="button" onClick={() => void sendMessage()} disabled={(!input.trim() && !references.length) || (activeMode === 'voice' && !voicePreviewText.trim()) || loading || !currentModel}><span aria-hidden="true">↗</span> {activeMode === 'chat' ? '发送' : `生成${modeLabel(activeMode)}`}</button>}
+                  : <button className="send-button" type="button" onClick={() => void sendMessage()} disabled={(!input.trim() && !references.length) || (activeMode === 'voice' && !voicePreviewText.trim()) || (activeMode === 'video' && video.savedAdaptive) || loading || !currentModel}><span aria-hidden="true">↗</span> {activeMode === 'chat' ? '发送' : `生成${modeLabel(activeMode)}`}</button>}
               </div>
           </div>
           </div>
-          <p className="composer-note">{activeMode === 'chat' ? '内容由平台模型生成，请核验重要信息' : '生成参数来自平台模型能力；创作结果按当前账户保存'}</p>
+          {activeMode === 'video' && video.savedAdaptive
+            ? <p className="composer-note" role="status">{fixedVideoRatioMessage}</p>
+            : <p className="composer-note">{activeMode === 'chat' ? '内容由平台模型生成，请核验重要信息' : '生成参数来自平台模型能力；创作结果按当前账户保存'}</p>}
         </div>}
       </section>
       {taskTrayOpen && <div className="task-tray-overlay" role="dialog" aria-modal="true" aria-labelledby="task-tray-title" onMouseDown={(event) => { if (event.target === event.currentTarget) setTaskTrayOpen(false) }}>

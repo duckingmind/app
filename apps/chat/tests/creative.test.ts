@@ -4,6 +4,7 @@ import {
   assetsFromResponse,
   creativeReferenceTransport,
   mediaSubmissionHeaders,
+  videoSelection,
   imageAspectRatios,
   imageGenerationParameters,
   imageOptions,
@@ -206,4 +207,31 @@ test('voice design completion restores its preview asset and durable voice ident
     id: 'voice-preview-asset', type: 'audio', assetId: 'voice-preview-asset',
     url: 'https://cdn.example/preview.mp3', contentType: 'audio/mpeg',
   }])
+})
+
+test('H3 video choices and request parameters use fixed ratios even with a stale catalog or draft', () => {
+  const model = { id: 'minimax-h3', supported_aspect_ratios: ['9:16', 'adaptive'], supported_resolutions: ['480p', '768p'],
+    supported_durations: [5, 15], output_constraints: { by_input_mode: {
+      text: { supported_aspect_ratios: ['16:9', 'adaptive'], default_aspect_ratio: '16:9' },
+      references: { supported_aspect_ratios: ['9:16', 'adaptive', '16:9', '4:3'], default_aspect_ratio: '4:3' },
+    } },
+  }
+  const draft = { duration: '15', resolution: '480p', aspectRatio: '' }
+  for (const count of [1, 3]) {
+    const initial = videoSelection(model, draft, count)
+    assert.deepEqual(initial.ratios, ['9:16', '16:9', '4:3'])
+    assert.deepEqual(initial.parameters, { input_mode: 'reference_image', duration: 15, resolution: '480p', aspect_ratio: '4:3' })
+    const saved = videoSelection(model, { ...draft, aspectRatio: 'adaptive' }, count)
+    assert.equal(saved.savedAdaptive, true)
+    assert.equal(saved.parameters.aspect_ratio, undefined)
+    assert.equal(videoSelection(model, { ...draft, aspectRatio: '9:16' }, count).parameters.aspect_ratio, '9:16')
+  }
+  assert.deepEqual(videoSelection(model, draft, 0).ratios, ['16:9'])
+  const legacy = { id: 'minimax-h3', supported_aspect_ratios: ['adaptive'], default_parameters: { aspect_ratio: 'adaptive' } }
+  assert.deepEqual(videoSelection(legacy, draft, 1).ratios, ['16:9'])
+  assert.equal(videoSelection(legacy, draft, 1).parameters.aspect_ratio, '16:9')
+  assert.equal(videoSelection({ ...legacy, supported_aspect_ratios: ['9:16', 'adaptive', '16:9'] }, draft, 1).parameters.aspect_ratio, '16:9')
+  const max = videoSelection({ ...model, id: 'minimax-h3-max' }, { ...draft, aspectRatio: 'adaptive' }, 1)
+  assert.equal(max.savedAdaptive, false)
+  assert.equal(max.parameters.aspect_ratio, 'adaptive')
 })

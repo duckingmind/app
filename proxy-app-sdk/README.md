@@ -12,6 +12,21 @@ npm install @ducking-mind/proxy-app-sdk
 该软件包包含 ESM JavaScript 和 TypeScript 类型声明。在本仓库中开发时，可使用
 `npm run build` 从源码构建 SDK。
 
+## 标准模型
+
+本仓库的 0.2.3 本地候选版通过 `createStandardModels(app.api)` 提供四个标准 ID、九种操作。需要支持标准估价和相应任务路由的 Gateway。0.2.0 不包含标准模型助手、图片变换及 3D 路由。使用本地包时，先在应用仓库根目录运行 `npm ci` 和 `npm pack --workspace proxy-app-sdk`，再在目标项目运行 `npm install /path/to/ducking-mind-proxy-app-sdk-0.2.3.tgz`。
+
+| 标准模型 | 可用操作 | 输入与输出 |
+| --- | --- | --- |
+| `image@1` | `generation`、`edit`、`cutout`、`upscale`、`layer_decompose` | 生成、编辑、抠图、4 倍放大或拆成 2–4 层 PNG |
+| `video@1` | `generation`、`upscale` | 生成视频，或将一条 MP4 放大 2、3、4 倍 |
+| `audio@1` | `music` | 歌词生成歌曲，或按提示词生成纯音乐。输出 MP3 |
+| `model3d@1` | `generation` | 一张应用图片资产生成无贴图的静态 GLB |
+
+先调用 `prepare` 获取报价。展示费用与素材处理范围，用户确认后保存本次幂等键，再调用 `submit`。提交超时用原键 `recover`。严格执行请使用 `createStandardModels(app.api, { execution: 'gpu_only' })` 和用户绑定的 App Session。图片分层、音乐、视频超分与 3D 只用合格 GPU。其他操作未指定执行限制时可能使用 API。仅 GPU 的文生图与单图编辑使用 `flux2-klein-4b` 的独立发布，固定返回一张 1024 × 1024 PNG。编辑用一张应用图片资产。未发布或未校准时不可报价。
+
+参阅[完整指南](STANDARD_MODELS.md)、[九组估价 JSON](examples/standard-estimates.json)、[两组仅 GPU 图片估价](examples/standard-gpu-images.json)和[可嵌入的 3D 示例](examples/model3d/studio.js)。可通过 `@ducking-mind/proxy-app-sdk/examples/model3d` 导入 `mountModel3D`。
+
 ## 无状态应用运行时契约
 
 服务端业务入口的公共契约属于 SDK，而不是 CLI：
@@ -95,7 +110,7 @@ const events = app.api.stream('/app-runtime/request', {
 for await (const event of events) console.log(event.data)
 ```
 
-快速接入及任务生命周期见[应用开发指南](../docs/APP_DEVELOPMENT.md#接入服务端-runtime)。Gateway 路由和会话边界见[应用 API 参考](../docs/API_REFERENCE.md#应用函数)。
+快速接入及任务生命周期见[应用开发指南](https://github.com/duckingmind/app/blob/main/docs/APP_DEVELOPMENT.md#接入服务端-runtime)。Gateway 路由和会话边界见[应用 API 参考](https://github.com/duckingmind/app/blob/main/docs/API_REFERENCE.md#应用函数)。
 
 Vite 配置从 `@ducking-mind/proxy-app-sdk/vite-runtime` 引入开发适配器；业务 handler 可以从 SDK
 根入口引入 `AppHandler`、`AppTaskFunction` 类型。请求入口导出 `handler`，任务入口默认导出包含 `handle` 的对象。
@@ -216,13 +231,13 @@ SDK 每次调用默认生成新的幂等键。响应丢失后再次调用时，�
 对象存储 PUT 或确认失败时不会再把文件字节回传给 Gateway。一次性上游输入应直接提交到对应操作接口，例如图片编辑的 multipart 参考图，不要创建媒体资产。
 
 模型和媒体相关操作请使用 `app.api.request()` 或 `app.api.stream()`。可用路由包括
-模型目录、Responses、chat completions、消息、图像生成/编辑以及视频、音乐或音色设计任务
+模型目录、Responses、chat completions、消息、图片生成、编辑、变换以及视频、3D、音乐和音色设计任务
 操作。向量（`/embeddings`）、TTS 和任务 `/content` 下载路由已经从 Gateway 数据面下线；
 媒体任务完成后使用响应中的 `asset_id` 或签名 `url`，不要拼接历史内容代理地址。当前公开路由由平台会话或 API Key 的 scope、账户权益、模型目录和 Gateway 路由策略共同决定；
 `manifest.apis` 仅用于兼容性描述，不需要逐项声明，也不会额外收窄授权。
 
-`POST /estimates` 可在提交前预估本次请求费用，参数为
-`{ model, model_type: 'image' | 'video' | 'text', operation, parameters }`。
+`POST /estimates` 支持两种独立写法。标准请求传 `standard_model`、`operation`、`reference_counts`、`output` 和可选 `selection`，按操作携带 `execution`、`input_profile`。
+具名请求传 `model` 及对应类型的计价字段，如图片和视频的 `parameters`、文本的 `prompt_tokens` 和 `completion_tokens`。
 此接口不创建任务、不冻结余额、不扣费。响应 `known: false`、`amount: null`
 表示价格暂不可用；不要将它显示为免费。预估金额可能随实际路由和用量变化，最终以结算为准。
 
@@ -322,7 +337,7 @@ CLI 先完成开发者授权，按 `manifest.id` 的公开 slug 解析平台应�
 分区。账号标识变化时应停止旧操作、重新挂载工作区；不应把旧账号缓存自动同步给新账号。
 旧会话缺少该字段时，SDK/宿主会尝试补全平台会话信息或通过回调刷新一次 App Session，不主动打开登录窗口。
 刷新后仍缺失或格式无效，会抛出 `APP_ACCOUNT_SCOPE_UNAVAILABLE`；应用应保留工作区并提示检查平台/宿主版本，不能使用共享默认分区。
-`app.auth.loginMode` 和 `app.auth.recoveryMode` 在 `direct` 下都返回 `host`。已发布应用仍支持在同源 Portal 页面由用户点击后调用 `app.auth.login()`，SDK 使用 `appVersion` 或已有会话中的版本申请会话。`local` 使用开发预览授权和 `localAppVersion`，`electron` 使用宿主登录。登录成功后按当前分区加载作品和偏好。详见[会话与错误](../docs/API_REFERENCE.md#会话与错误)。
+`app.auth.loginMode` 和 `app.auth.recoveryMode` 在 `direct` 下都返回 `host`。已发布应用仍支持在同源 Portal 页面由用户点击后调用 `app.auth.login()`，SDK 使用 `appVersion` 或已有会话中的版本申请会话。`local` 使用开发预览授权和 `localAppVersion`，`electron` 使用宿主登录。登录成功后按当前分区加载作品和偏好。详见[会话与错误](https://github.com/duckingmind/app/blob/main/docs/API_REFERENCE.md#会话与错误)。
 
 macOS 上 CLI 仅使用钥匙串保存开发者授权。Portal 管理 HttpOnly 设备 Cookie；App Session 由浏览器保存在当前标签页的 `sessionStorage`。`app.auth.logout()` 清除当前客户端会话和当前标识的标签页存储键，Portal 登录仍然有效。本地开发和已发布应用都通过 Portal 登录获取 App Session。其他系统或钥匙串不可用时，CLI 只在进程内保存开发者授权；`proxy-app dev <app-directory> --no-auth-cache` 可禁用该持久缓存。发布构建中不要启用本地开发选项。
 
@@ -368,7 +383,7 @@ npx proxy-app pack apps/my-app dist/my-app.zip
 
 主应用在首次安装时发布能力目录，调用时按需启动子应用并等待处理器。业务处理器应在登录和数据就绪后注册，并在失效时注销。确认尚未执行任何业务修改的拒绝可抛出带 `executionStarted: false` 的错误；SDK 会将该标记传给宿主，使后续写操作可以继续。开始修改后不得使用此标记。
 
-完整示例和写入约束见[应用开发指南](../docs/APP_DEVELOPMENT.md)。
+完整示例和写入约束见[应用开发指南](https://github.com/duckingmind/app/blob/main/docs/APP_DEVELOPMENT.md)。
 
 `agent.setStatus(status, { scope?, priority? })` 上报 `ready`、`auth_required`、`loading`、`no_document`、`busy` 或 `error`，支持 `reason`、`retryable`、`nextAction` 和当前文档 ID。返回的清理函数只移除自身状态；优先级较高的登录/加载作用域可覆盖编辑器状态。注册与状态上报串行发送并绑定页面 epoch，`agent.ready()` 可等待队列完成。
 

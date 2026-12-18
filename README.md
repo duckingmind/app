@@ -53,6 +53,10 @@ npm test
 npm install --global @ducking-mind/proxy-app-cli
 ```
 
+## 图片、视频、音乐和 3D
+
+[标准模型接入指南](proxy-app-sdk/STANDARD_MODELS.md)列出 `image@1`、`video@1`、`audio@1`、`model3d@1` 的九种操作，以及估价、用户确认、提交和超时恢复流程。SDK 0.2.3 本地候选版支持仅 GPU 文生图和单图编辑，可从本仓库构建。0.2.0 缺少标准模型助手和 3D 路由。能否执行取决于所连接的 Gateway、用户权限和实时供给。
+
 ## 创建并运行应用
 
 在工作区或安装 CLI 后创建应用项目。新应用使用 `create` 在平台上登记，管理凭证见下方说明。
@@ -152,5 +156,6 @@ app/
 - [应用市场指南](docs/APP_MARKET.md)
 - [无状态 JavaScript 服务端函数契约](proxy-app-sdk/README.md#无状态应用运行时契约)
 - [API 参考](docs/API_REFERENCE.md)
+- [标准模型接入指南](proxy-app-sdk/STANDARD_MODELS.md) · [九组估价示例](proxy-app-sdk/examples/standard-estimates.json) · [单图转 3D](docs/API_REFERENCE.md#单图生成-3d-网格)
 - [参与贡献](CONTRIBUTING.md)
 - [安全策略](SECURITY.md)

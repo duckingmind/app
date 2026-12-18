@@ -254,3 +254,22 @@ test('local development login preserves the Portal exchange error code and reque
     else globalThis.window = previousWindow
   }
 })
+
+test('desktop profile reads use the host bridge while unrelated host methods stay unavailable', async () => {
+  const previousWindow = globalThis.window
+  globalThis.window = { location: { hostname: '' }, addEventListener() {}, removeEventListener() {} } as any
+  const calls: string[] = []
+  try {
+    const app = createAppClient('pelican', {
+      runtime: 'electron',
+      electronHost: { call: async (method: string) => { calls.push(method); return { id: 'desktop-user' } } } as any,
+    })
+    assert.deepEqual(await app.user.getProfile(), { id: 'desktop-user' })
+    await assert.rejects(app.platform.capabilities(), { code: 'APP_RUNTIME_METHOD_NOT_SUPPORTED' })
+    assert.deepEqual(calls, ['user.profile.read'])
+    app.destroy()
+  } finally {
+    if (previousWindow === undefined) delete (globalThis as any).window
+    else globalThis.window = previousWindow
+  }
+})

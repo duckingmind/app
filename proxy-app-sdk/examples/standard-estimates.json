@@ -1,0 +1,114 @@
+{
+  "image": {
+    "standard_model": "image@1",
+    "operation": "generation",
+    "output": {
+      "count": 1,
+      "format": "png"
+    }
+  },
+  "edit": {
+    "standard_model": "image@1",
+    "operation": "edit",
+    "reference_counts": {
+      "reference_image": 1
+    },
+    "output": {
+      "format": "png"
+    }
+  },
+  "cutout": {
+    "standard_model": "image@1",
+    "operation": "cutout",
+    "reference_counts": {
+      "source_image": 1
+    },
+    "output": {
+      "return_mask": true,
+      "format": "png"
+    }
+  },
+  "upscale": {
+    "standard_model": "image@1",
+    "operation": "upscale",
+    "reference_counts": {
+      "source_image": 1
+    },
+    "output": {
+      "scale": 4,
+      "format": "png"
+    }
+  },
+  "layers": {
+    "standard_model": "image@1",
+    "operation": "layer_decompose",
+    "execution": "gpu_only",
+    "reference_counts": {
+      "source_image": 1
+    },
+    "input_profile": {
+      "source_image": {
+        "probe_id": "<source_image.probe_id>"
+      }
+    },
+    "output": {
+      "layer_count": 3,
+      "format": "png"
+    }
+  },
+  "video": {
+    "standard_model": "video@1",
+    "operation": "generation",
+    "reference_counts": {
+      "first_frame": 1
+    },
+    "output": {
+      "duration_s": 5,
+      "aspect_ratio": "9:16",
+      "audio": "silent",
+      "format": "mp4"
+    }
+  },
+  "videoUpscale": {
+    "standard_model": "video@1",
+    "operation": "upscale",
+    "execution": "gpu_only",
+    "reference_counts": {
+      "source_video": 1
+    },
+    "input_profile": {
+      "source_video": {
+        "probe_id": "<source_video.probe_id>"
+      }
+    },
+    "output": {
+      "scale": 2,
+      "format": "mp4"
+    }
+  },
+  "music": {
+    "standard_model": "audio@1",
+    "operation": "music",
+    "execution": "gpu_only",
+    "input_profile": {
+      "prompt_length_bucket": 256,
+      "lyrics_length_bucket": 0
+    },
+    "output": {
+      "audio_mode": "instrumental",
+      "format": "mp3"
+    }
+  },
+  "mesh": {
+    "standard_model": "model3d@1",
+    "operation": "generation",
+    "reference_counts": {
+      "reference_image": 1
+    },
+    "output": {
+      "format": "glb",
+      "representation": "mesh",
+      "appearance": "geometry"
+    }
+  }
+}

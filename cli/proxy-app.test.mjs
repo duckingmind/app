@@ -778,7 +778,7 @@ test('legacy explicit permissions and APIs accept the complete public catalog an
   const manifestPath = join(appDir, 'manifest.json')
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
   manifest.permissions = ['user.profile.read', 'platform.capabilities.read', 'storage.user', 'notification', 'theme.read', 'locale.read']
-  manifest.apis = ['model.responses', 'model.chat', 'model.messages', 'model.embeddings', 'model.images', 'model.videos', 'model.music', 'model.voice_design', 'model.tts']
+  manifest.apis = ['model.responses', 'model.chat', 'model.messages', 'model.embeddings', 'model.images', 'model.videos', 'model.models3d', 'model.music', 'model.voice_design', 'model.tts']
   await writeFile(manifestPath, JSON.stringify(manifest))
   assert.equal(JSON.parse((await exec(process.execPath, [cli.pathname, 'validate', appDir])).stdout).valid, true)
   manifest.permissions.push('unknown.permission')

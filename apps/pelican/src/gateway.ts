@@ -10,6 +10,9 @@ export type StoredGenerationTask = {
   taskId: string
   requestId: string
   userId?: string
+  model?: string
+  modelName?: string
+  reasoningEffort?: string
 }
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 
@@ -25,8 +28,8 @@ export function generationTaskSubmission(model: string, modelName: string, reaso
   }
 }
 
-export function generationTaskStorageKeys(appId: string, appVersion: string) {
-  const prefix = `proxy-app:${appId}:generation`
+export function generationTaskStorageKeys(appId: string, appVersion: string, accountScope?: string) {
+  const prefix = `proxy-app:${appId}:generation${accountScope ? ':' + encodeURIComponent(accountScope) : ''}`
   return {
     activeTask: `${prefix}:active-task`,
     pendingSubmission: `${prefix}:${appVersion}:pending-submission`,
@@ -36,7 +39,13 @@ export function generationTaskStorageKeys(appId: string, appVersion: string) {
 export function readStoredGenerationTask(storage: StorageLike | null, key: string): StoredGenerationTask | null {
   const value = readStoredObject(storage, key)
   if (!value || typeof value.taskId !== 'string' || !value.taskId || typeof value.requestId !== 'string' || !value.requestId) return null
-  return { taskId: value.taskId, requestId: value.requestId, ...(typeof value.userId === 'string' && value.userId ? { userId: value.userId } : {}) }
+  return {
+    taskId: value.taskId, requestId: value.requestId,
+    ...(typeof value.userId === 'string' && value.userId ? { userId: value.userId } : {}),
+    ...(typeof value.model === 'string' ? { model: value.model } : {}),
+    ...(typeof value.modelName === 'string' ? { modelName: value.modelName } : {}),
+    ...(typeof value.reasoningEffort === 'string' ? { reasoningEffort: value.reasoningEffort } : {}),
+  }
 }
 
 export function writeStoredGenerationTask(storage: StorageLike | null, key: string, value: StoredGenerationTask | null) {
@@ -95,5 +104,31 @@ function writeStoredObject(storage: StorageLike | null, key: string, value: unkn
     else storage.setItem(key, JSON.stringify(value))
   } catch {
     // Task execution is Gateway-owned; browser storage only restores UI tracking.
+  }
+}
+
+/** Read the old unscoped keys only after confirming the owner. A failed copy
+ * leaves the original intact, and a different account can still recover it. */
+export function restoreGenerationTracking(storage: StorageLike | null, appId: string, version: string, accountScope: string, userId: string) {
+  const keys = generationTaskStorageKeys(appId, version, accountScope)
+  const legacy = generationTaskStorageKeys(appId, version)
+  function restore<T extends { userId?: string }>(field: keyof typeof keys, read: (storage: StorageLike | null, key: string) => T | null) {
+    const current = read(storage, keys[field])
+    if (current) return current.userId === userId ? current : null
+    const old = read(storage, legacy[field])
+    if (!storage || !old || !userId || old.userId !== userId) return null
+    try {
+      const encoded = JSON.stringify(old)
+      storage.setItem(keys[field], encoded)
+      if (storage.getItem(keys[field]) === encoded && JSON.stringify(read(storage, legacy[field])) === encoded) {
+        storage.removeItem(legacy[field])
+      }
+    } catch { /* The original can still be recovered on the next load. */ }
+    return old
+  }
+  return {
+    keys,
+    activeTask: restore('activeTask', readStoredGenerationTask),
+    pendingSubmission: restore('pendingSubmission', readPendingGenerationSubmission),
   }
 }
